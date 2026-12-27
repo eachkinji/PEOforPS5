@@ -1,0 +1,55 @@
+name: Build PEOforPS5
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 Clang 18、LLD 18 与构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bash clang-18 lld-18 llvm-18 make python3 python3-pil python3-numpy wget unzip
+
+      - name: 检出 FruitBasket v0.3.7 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: hadobedo/FruitBasket
+          ref: 460c8191f0eec90470b9a1b6a05c26ee4dd3b672
+          path: build/FruitBasket
+          persist-credentials: false
+
+      - name: 下载并安装 ps5-payload-sdk
+        run: |
+          wget -q https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  ps5-payload-sdk.zip' | sha256sum -c -
+          sudo unzip -q -d /opt ps5-payload-sdk.zip
+          ls -la /opt/ps5-payload-sdk/bin
+
+      - name: 构建带四款手机应用的 PEO 并运行离线测试
+        run: |
+          export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+          export FRUITBASKET_DIR="$PWD/build/FruitBasket"
+          export PATH="/usr/bin:/usr/lib/llvm-18/bin:$PS5_PAYLOAD_SDK/bin:$PATH"
+          export HOST_CC=clang-18 LLVM_CONFIG=/usr/bin/llvm-config-18
+          python3 -c 'import PIL, numpy'
+          make RES_CC=clang-18 RES_LD=ld.lld-18 syntax-check loader-check all test phone-check
+          python3 tools/package_phone.py
+
+      - name: 上传 PEOforPS5 主程序
+        uses: actions/upload-artifact@v4
+        with:
+          name: PEOforPS5-PPSA38500-01.002.001
+          path: build/PEOforPS5_v*.elf
+          if-no-files-found: error

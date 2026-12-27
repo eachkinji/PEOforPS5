@@ -1,0 +1,54 @@
+# 严格忽略游戏主程序、参考二进制、原始插件包与构建产物
+reference/
+Original/
+build/
+*.bin
+*.asi
+*.elf
+*.o
+*.log
+*.lock
+__pycache__/
+.DS_Store
+Thumbs.db
+
+# 本地资料、调试记录、未发布的包和配置
+/GTA6_执法单位警徽/
+*.zip
+*.bundle
+*.dmp
+*.core
+*.pcap
+*.pcapng
+*.bak
+*.local
+peo.ini
+!/config/peo.ini
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 运行记录和本地工作笔记
+logs/
+*.log.*
+*.dump
+*.trace
+*.crash
+/notes/
+/local/
+
+# 公开文档只包含当前使用说明、构建说明、素材与署名
+/docs/*
+!/docs/fruitbasket.md
+!/docs/config_index.md
+!/docs/build_and_test_guide.md
+!/docs/THIRD_PARTY.md
+!/docs/FrostFlash-LICENSE.txt
+!/docs/FruitBasket-LICENSE.txt
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/peo-for-ps5.svg

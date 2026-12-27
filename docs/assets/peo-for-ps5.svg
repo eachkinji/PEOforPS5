@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1100" height="284" viewBox="0 0 1100 284" role="img" aria-labelledby="title desc">
+  <title id="title">PEO for PS5 · Police Ecology Optimize · 警察生态优化</title>
+  <desc id="desc">向 Frost_Flash 的 PoliceEcologyOptimize 原版字标致敬。红蓝渐变的 PEO 与蓝色的 for PS5 字标。</desc>
+  <defs>
+    <linearGradient id="peo" gradientUnits="userSpaceOnUse" x1="0" x2="552">
+      <stop stop-color="#dd111b"/><stop offset=".20" stop-color="#fa4354"/>
+      <stop offset=".49" stop-color="#a35496"/><stop offset=".78" stop-color="#5249cb"/>
+      <stop offset="1" stop-color="#1727e0"/>
+    </linearGradient>
+    <linearGradient id="console" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#121e7d"/><stop offset=".54" stop-color="#1449c7"/><stop offset="1" stop-color="#2b86ff"/>
+    </linearGradient>
+    <linearGradient id="police">
+      <stop stop-color="#ca0712"/><stop offset=".18" stop-color="#ef3249"/>
+      <stop offset=".48" stop-color="#944b8b"/><stop offset=".76" stop-color="#4a42be"/>
+      <stop offset="1" stop-color="#1319d2"/>
+    </linearGradient>
+    <linearGradient id="light" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".13"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#180038" stop-opacity=".11"/>
+    </linearGradient>
+    <filter id="shadow" x="-12%" y="-36%" width="124%" height="176%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3.4"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 .09  0 0 0 0 .08  0 0 0 0 .23  0 0 0 1 0"/>
+    </filter>
+    <!-- Custom slanted block capitals. All lettering is vector geometry. -->
+    <path id="initials" fill-rule="evenodd" d="
+      M0 0H150V80H39V114H0Z M39 23H111V56H39Z
+      M198 0H348L329 23H237V44H337V69H237V91H329L348 114H198Z
+      M396 0H546V114H422L396 88Z M435 23V75L451 91H507V23Z"/>
+    <path id="facets" d="
+      M0 0L12 8V114H0Z M111 23H125V56H111Z
+      M198 0L210 8V114H198Z M237 23H329L336 15H229V44H237Z M237 69H337V62H229V91H237Z
+      M396 0L409 8V85L437 114H422L396 88Z M507 23H520V99H446L451 91H507Z"/>
+    <path id="for" fill-rule="evenodd" d="
+      M0 36V25H7V20Q7 4 24 4H37V15H27Q21 15 21 20V25H34L31 36H21V65H7V36Z
+      M52 24H61Q78 24 78 41V49Q78 66 61 66H52Q35 66 35 49V41Q35 24 52 24Z
+      M55 35Q49 35 49 42V48Q49 55 55 55H58Q64 55 64 48V42Q64 35 58 35Z
+      M84 25H97V31Q103 24 112 24H120L117 37H109Q98 37 98 47V65H84Z"/>
+    <path id="ps5" fill-rule="evenodd" d="
+      M0 0H89V55H24V80H0Z M24 17H65V38H24Z
+      M114 0H192L178 17H123V31H177L190 44V67L177 80H99L112 63H167V49H113L100 36V14Z
+      M202 0H291L277 17H225V31H276L289 44V66L275 80H200L214 63H265V48H202Z"/>
+    <g id="main" transform="translate(65 22) skewX(-10)">
+      <use xlink:href="#initials" fill="url(#peo)"/>
+      <g transform="translate(571 49) scale(.975 1)">
+        <use xlink:href="#for" fill="#253878"/>
+      </g>
+      <g transform="translate(706 34)">
+        <use xlink:href="#ps5" fill="url(#console)"/>
+      </g>
+    </g>
+    <path id="english" fill-rule="evenodd" d="
+      M0 0H40V23H11V32H0Z M11 7H29V16H11Z
+      M47 0H87V32H54L47 25Z M58 7V21L62 25H76V7Z
+      M94 0H105V25H130L123 32H94Z
+      M137 0H148V32H137Z
+      M155 0H194L187 7H166V25H194L187 32H155Z
+      M201 0H240L233 7H212V12H237V20H212V25H233L240 32H201Z
+      M268 0H307L300 7H279V12H304V20H279V25H300L307 32H268Z
+      M314 0H353L346 7H325V25H353L346 32H314Z
+      M360 0H400V32H367L360 25Z M371 7V21L375 25H389V7Z
+      M407 0H418V25H443L436 32H407Z
+      M450 0H490V32H457L450 25Z M461 7V21L465 25H479V7Z
+      M497 0H537L530 7H508V25H526V19H517L523 12H537V32H497Z
+      M544 0H558L566 10L574 0H588L572 19V32H560V19Z
+      M616 0H656V32H623L616 25Z M627 7V21L631 25H645V7Z
+      M663 0H703V23H674V32H663Z M674 7H692V16H674Z
+      M710 0H752L745 7H736V32H725V7H717Z
+      M759 0H770V32H759Z
+      M777 0H783L799 12L815 0H821V32H810V15L799 23L788 15V32H777Z
+      M828 0H839V32H828Z
+      M846 0H887L867 25H880L887 32H846L866 7H853Z
+      M894 0H933L926 7H905V12H930V20H905V25H926L933 32H894Z"/>
+    <path id="han" d="
+      M2 4H25 M9 1V7 M20 1V7 M6 10L2 17 M6 12H25V22L23 25H21 M6 18H16V24H6Z M35 1L29 11 M33 6H53 M48 7L45 14L39 20L30 24 M34 13L40 19L52 24 M25 27L28 30 M3 31H52 M10 37H45 M10 43H45 M10 56V49H45V56 M10 56H45
+      M96 1L99 5 M74 13V6H122V13 M87 12L77 21 M86 15H98L91 25L83 31L73 35 M84 20L89 24 M78 26L82 29 M103 14L109 24L116 30L124 33 M106 16H118L113 23 M92 30H106 M82 38H114 M98 39V54H92 M87 44L78 52 M110 45L119 52
+      M152 5L150 15L145 23 M152 14H191 M169 2V51 M150 32H188 M144 52H194
+      M217 10H263 M240 2L239 12L235 23L228 30L216 35 M242 15L249 25L256 31L265 34 M237 27L243 34 M222 41L217 52 M231 40V50L234 53H249L252 51L253 46 M239 39L245 45 M259 40L265 50
+      M299 2L293 16L286 25 M294 16V54 M302 16H336 M313 2V18L312 30L308 42L300 53 M319 17V49L322 52H333L336 48V42 M325 3L332 10
+      M371 2L364 17L357 25 M365 16V54 M382 2V48L386 52H403L406 49V40 M404 11L394 22L383 30L373 35"/>
+    <g id="wordmark" stroke-linejoin="round" stroke="#fff" paint-order="stroke fill">
+      <use xlink:href="#main" stroke-width="9"/>
+      <g transform="translate(65 22) skewX(-10)" stroke="none">
+        <use xlink:href="#facets" fill="#2b003c" opacity=".2"/>
+        <use xlink:href="#initials" fill="url(#light)"/>
+        <use xlink:href="#ps5" transform="translate(706 34)" fill="url(#light)"/>
+      </g>
+      <use xlink:href="#english" transform="translate(56 152) skewX(-10) scale(1.06324 1)" stroke-width="8" fill="url(#police)"/>
+      <g transform="translate(350 203) skewX(-10)" fill="none" stroke-linecap="square">
+        <use xlink:href="#han" stroke="#fff" stroke-width="11"/>
+        <use xlink:href="#han" stroke="url(#police)" stroke-width="5.3" stroke-linejoin="round"/>
+      </g>
+    </g>
+  </defs>
+  <use xlink:href="#wordmark" transform="translate(0 3)" filter="url(#shadow)" opacity=".48"/>
+  <use xlink:href="#wordmark"/>
+</svg>

@@ -1,0 +1,106 @@
+/* Run the shared controller through real transitions rather than testing
+ * isolated flags. One camera and one owner throughout the entire session. */
+static void start_vehicle(void) {
+    launch_camera_at(1,PEO_BODYCAM_EYES | PEO_BODYCAM_FX_OFF);
+    assert(valid && created==1 && clips==1 && !visible);
+    visible=1;
+    game_cam=0;
+    tick(16);
+    assert(feed && !item && !mounted_bone && !shown.effects && pad_mode==3);
+}
+
+static void test_vehicle_feeds(void) {
+    reset();
+    PeoPedSnap *p=cop(4,4,0);
+    SimVehicle *far=make_vehicle(81,0,14.f);
+    SimVehicle *near=make_vehicle(94,0,6.f);
+    SimVehicle *air=make_vehicle(72,1,70.f);
+    near->driver=p->ref;
+    speaker=p->slot;
+    watch_feed();
+    assert(!scans && mounted_bone && shown.speaking && shown.feed==PEO_HUD_FEED_BODY);
+    pad.group_next=1; tick(25);
+    assert(!mounted_bone && mount_releases==1 && shown.feed==PEO_HUD_FEED_DASH);
+    assert(officer==94 && channel==2 && channels==2 && fov==88.f && scans==1);
+    assert(shown.model==peo_ent_model(p->ref) && shown.speed_kmh==45 && shown.zoom_x10==0);
+    assert(!shown.speaking && shown.status==OFFICER_UNKNOWN && shown.clock.year==2019);
+    assert(fabsf(camera_pos.y-.53f)<.001f && fabsf(camera_pos.z-1.345f)<.001f);
+    near->rotation=(PeoVec3){.1f,.04f,1.5707963f};
+    near->pos.x=40.f; near->speed=NAN; tick(25);
+    assert(officer==94 && fabsf(camera_pos.x-39.47f)<.001f && camera_rot.y==.04f);
+    assert(fabsf(camera_rot.x-.035f)<.001f && shown.speed_kmh==UINT32_MAX);
+    far->missing=1;
+    pad.next=1; tick(25);
+    assert(channel==1 && officer==81 && shown.model==0 && fabsf(camera_pos.x-14.f)<.001f);
+    assert(fabsf(camera_pos.y-.48f)<.001f && fabsf(camera_pos.z-1.37f)<.001f);
+    pad.group_next=1; tick(25);
+    assert(shown.feed==PEO_HUD_FEED_AIR && officer==72 && channel==1 && channels==1);
+    assert(fov>67.f && fov<69.f && air_probes==1 && camera_pos.z<69.f && shown.speed_kmh==0);
+    assert(camera_rot.x<-.65f && camera_rot.z>1.55f && camera_rot.z<1.64f && shown.zoom_x10==10);
+    float yaw=camera_rot.z, pitch=camera_rot.x;
+    air->rotation.z=1.f; tick(25);
+    assert(camera_rot.z==yaw && camera_rot.x==pitch);
+    pad.rx=255; pad.ry=0; pad.r2=255; tick(50);
+    assert(camera_rot.z<yaw && camera_rot.x>pitch && fov<66 && shown.zoom_x10>10);
+    for (int i=0;i<49;++i) tick(50);
+    assert(shown.zoom_x10==60 && fov>12 && fov<13 && camera_rot.x<=-.055f && scans<=4);
+    pad.rx=pad.ry=128; pad.r2=0;
+    float saved=camera_rot.z;
+    pad.group_previous=1; tick(25);
+    assert(officer==81 && shown.feed==PEO_HUD_FEED_DASH && shown.zoom_x10==0);
+    pad.group_previous=1; tick(25);
+    assert(officer==4 && mounted_bone && shown.speaking && fov==94.f && !shown.speed_kmh);
+    pad.group_previous=1; tick(25);
+    assert(officer==72 && !mounted_bone && shown.zoom_x10==60 && camera_rot.z==saved);
+    pad.l2=255;
+    for (int i=0;i<42;++i) tick(50);
+    assert(shown.zoom_x10==10 && fov>67.f);
+    pad.l2=0;
+    air_contact=1; tick(16);
+    assert(camera_pos.z>69.3f && camera_pos.z<70.f);
+    air->alive=0; tick(25);
+    assert(shown.feed==PEO_HUD_FEED_BODY && mounted_bone && created==1 && !releases);
+    pad.cancel=1; tick(25);
+    assert(!feed && !mounted_bone && mount_releases==mount_binds && restored==1);
+    puts("PASS BODY/DASH/AIR, stable per-group channel, one lens, badge source, ground probe, gimbal and zoom");
+
+    reset();
+    near=make_vehicle(36,0,2.f); near->missing=7;
+    start_vehicle();
+    assert(officer==36 && shown.feed==PEO_HUD_FEED_DASH && fabsf(camera_pos.z-1.21f)<.001f);
+    pad.group_next=1; tick(20);
+    assert(officer==36 && !releases);
+    near->outside=1; near->pos.x=500;
+    for (int i=0;i<22;++i) tick(50);
+    assert(officer==36 && camera_pos.x==500 && channels==1);
+    PeoVec3 last=camera_pos;
+    near->rotation.x=NAN; tick(25);
+    assert(!peo_dist_sq(last,camera_pos));
+    near->rotation.x=0;
+    far=make_vehicle(37,0,40);
+    tick(180); pad.previous=1; tick(30);
+    assert(officer==37 && channels==1 && channel==1);
+    far->id.ref.hi++;
+    far->missing=1; tick(180);
+    assert(officer==37 && fabsf(camera_pos.y-.48f)<.001f);
+    far->alive=0; tick(180);
+    assert(!feed && !mod_fpv_active() && releases==1 && restored==1);
+
+    reset();
+    near=make_vehicle(38,0,12.f); near->retire=1;
+    air=make_vehicle(40,1,33.f); air->missing=24;
+    SimVehicle *air2=make_vehicle(41,1,60.f);
+    start_vehicle();
+    assert(officer==40 && shown.feed==PEO_HUD_FEED_AIR && fabsf(camera_pos.z-68.87f)<.001f);
+    pad.next=1; tick(20);
+    assert(officer==41 && shown.zoom_x10==10 && channels==2);
+    air2->alive=0; tick(180);
+    assert(officer==40 && channels==1);
+    p=cop(42,5,0);
+    pad.group_previous=1; tick(20);
+    assert(officer==p->slot && shown.feed==PEO_HUD_FEED_BODY && !shown.effects);
+    assert(shown.mount==PEO_BODYCAM_EYES && mounted_bone==3);
+    frame.mission_suspended=1; tick(20);
+    assert(!mod_fpv_active() && !mounted_bone && !feed && restored==1);
+    puts("PASS vehicle-only startup, mount fallbacks, slot generation, off-scan, empty groups and signal loss");
+}

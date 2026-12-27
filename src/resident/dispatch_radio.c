@@ -1,0 +1,85 @@
+/* 原生警情快照可能晚于实际报案。手动与自动两类来源分别计时，
+ * 撤回手动呼叫时保留警员或路人刚刚提交的报案。 */
+#include "dispatch_radio.h"
+
+#define RADIO_HOLD_MS 6000U
+
+typedef struct RadioHold {
+    uint32_t start_ms;
+    uint8_t active;
+} RadioHold;
+
+static RadioHold g_manual_hold, g_npc_hold;
+
+static void reset_holds(void) {
+    g_manual_hold.active = g_npc_hold.active = 0;
+}
+
+uint8_t dispatch_radio_mode(void) {
+    const PeoControlPage *ctrl = peo_ctrl();
+    if (!ctrl || ctrl->magic != PEO_CTRL_MAGIC) return 0;
+    uint8_t mode = ctrl->cfg.vcpd_scanner_mode;
+    return mode <= 2 ? mode : 0;
+}
+
+void dispatch_radio_set_mode(uint8_t mode) {
+    PeoControlPage *ctrl = peo_ctrl();
+    if (!ctrl || ctrl->magic != PEO_CTRL_MAGIC) return;
+    if (mode > 2) mode = 0;
+    if (mode) reset_holds();
+    ctrl->cfg.vcpd_scanner_mode = mode;
+    ctrl->tel.scanner_override = mode;
+}
+
+void dispatch_radio_init(void) {
+    reset_holds();
+    dispatch_radio_set_mode(dispatch_radio_mode());
+}
+
+static int still_held(RadioHold *hold, uint32_t now) {
+    if (hold->active && now - hold->start_ms >= RADIO_HOLD_MS) hold->active = 0;
+    return hold->active;
+}
+
+/* 各入口统一经过开关、任务和强制模式判断。仅自动模式创建保持时间。 */
+static void update(const PeoFrameCtx *ctx, int has_anchor, int player, RadioHold *start) {
+    const PeoControlPage *ctrl = peo_ctrl();
+    if (!ctx || !ctrl || ctrl->magic != PEO_CTRL_MAGIC) {
+        reset_holds();
+        return;
+    }
+    int enabled = ctrl->cfg.vcpd_enabled && ctx->player_valid && !ctx->mission_suspended;
+    uint8_t mode = dispatch_radio_mode();
+    if (!enabled || mode || !ctrl->cfg.vcpd_scanner_audio) {
+        reset_holds();
+        peo_scanner_audio_apply(enabled && mode == 1);
+        return;
+    }
+    if (start) *start = (RadioHold){.start_ms = ctx->now_ms, .active = 1};
+    int manual = still_held(&g_manual_hold, ctx->now_ms);
+    int npc = still_held(&g_npc_hold, ctx->now_ms);
+    peo_scanner_audio_apply(manual || npc || player || has_anchor || ctx->active_incidents > 0);
+}
+
+void dispatch_radio_report(const PeoFrameCtx *ctx, int from_vcpd) {
+    update(ctx, 0, 0, from_vcpd ? &g_manual_hold : &g_npc_hold);
+}
+
+void dispatch_radio_player(const PeoFrameCtx *ctx) {
+    /* 玩家直通缉只在请求前准备电台，下一帧起仍由原生警情决定。 */
+    update(ctx, 0, 1, NULL);
+}
+
+void dispatch_radio_tick(const PeoFrameCtx *ctx, int has_anchor) {
+    update(ctx, has_anchor, 0, NULL);
+}
+
+void dispatch_radio_cancel_vcpd(const PeoFrameCtx *ctx) {
+    g_manual_hold.active = 0;
+    dispatch_radio_tick(ctx, 0);
+}
+
+void dispatch_radio_shutdown(void) {
+    reset_holds();
+    peo_scanner_audio_apply(0);
+}
