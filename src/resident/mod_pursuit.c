@@ -1,4 +1,4 @@
-/* 模块 4：按案件追捕、阶梯升星、增援及测试驾驶员生成。 */
+/* 模块 4：按案件追捕、阶梯升星与增援。 */
 #include "mod_pursuit.h"
 #include "law_events.h"
 #include "patrol_progress.h"
@@ -6,7 +6,6 @@
 #define PURSUIT_MAX_TRACKS 8
 #define PURSUIT_LOST_MS 15000U
 #define PURSUIT_STOP_MS 15000U
-#define PURSUIT_WAIT_CASE_MS 4000U
 #define PURSUIT_SEAT_GRACE_MS 1500U
 #define PURSUIT_DRIVE_MIN_MS 3000U
 #define PURSUIT_RAISE_RETRY_MS 1000U
@@ -19,41 +18,12 @@ enum PursuitPause { PURSUING, SUSPENDED, LOST_CONTACT, STOPPED_IN_SIGHT };
 typedef struct PursuitTrack {
     PeoEntityRef ref, escape_vehicle, escape_cop;
     PeoVec3 escape_origin;
-    /* 仅测试追捕持有生成的司机和原车。嫌犯换车后不能释放新的路人车。 */
-    PeoEntityRef test_vehicle;
-    uint32_t test_logged_ms;
     uint32_t slot, incident, elapsed_ms, last_ms, next_dispatch_ms, lost_ms, stopped_ms;
     uint32_t last_raise_ms, step_ms, requests, escape_ms, slow_ms, seat_lost_ms;
     uint8_t paused, tier, raise_attempts, base_stars, slow, seat_pending, confirmed_driver;
 } PursuitTrack;
 
-typedef enum PursuitSpawnStage {
-    TEST_IDLE, TEST_LOAD_CAR, TEST_REQUEST_DRIVER, TEST_WAIT_DRIVER, TEST_CHECK_SEAT
-} PursuitSpawnStage;
-
-typedef struct PursuitTestState {
-    PursuitSpawnStage stage;
-    uint32_t started_ms, stage_ms, last_seat_ms, driver_slot;
-    unsigned retries, model_index, seat_attempts;
-    uint64_t ped_model_key;
-    PeoAsyncVehLoad veh_load;
-    PeoAsyncPedSpawn spawn;
-    PeoVec3 pos;
-    float heading_rad;
-    PeoEntityRef vehicle, driver;
-} PursuitTestState;
-
-/* 测试追捕经典逃逸车型（sultan / granger / baller2 / emperor） */
-static const uint64_t g_pur_test_vehs[] = {
-    0x17E47FD641C94862ULL, /* sultan */
-    0x1226EFAFEE3CCE80ULL, /* granger */
-    0xAC66DA55BED1EB5FULL, /* baller2 */
-    0x8DB3B5E206EACA67ULL, /* emperor */
-};
-enum { TEST_MODEL_COUNT = sizeof(g_pur_test_vehs) / sizeof(g_pur_test_vehs[0]) };
-
 static PursuitTrack g_tracks[PURSUIT_MAX_TRACKS];
-static PursuitTestState g_test;
 static PeoEntityRef g_pursuit_player;
 static uint32_t g_pursuit_tick_ms;
 static uint8_t g_pursuit_scanned, g_response_mode, g_assist_tried;
@@ -62,7 +32,6 @@ static unsigned g_assist_cursor;
 
 void mod_pursuit_init(void) {
     peo_memset(g_tracks, 0, sizeof(g_tracks));
-    peo_memset(&g_test, 0, sizeof(g_test));
     g_pursuit_player = (PeoEntityRef){0};
     g_pursuit_scanned = g_assist_tried = g_response_mode = 0;
     g_assist_cursor = g_observed_count = 0;
@@ -70,7 +39,6 @@ void mod_pursuit_init(void) {
 }
 
 uint32_t mod_pursuit_active_count(void) {
-    /* 读档时留下的引用只等归还，不能算在活动追捕中。 */
     if (!peo_ref_valid(g_pursuit_player)) return 0;
     if (g_response_mode != PEO_RESPONSE_LEGACY) return g_observed_count;
     uint32_t count = 0;
@@ -85,44 +53,12 @@ static void *resolve_driver(const PeoFrameCtx *ctx, PeoEntityRef driver, uint32_
     return ptr && peo_entity_slot(ptr) == slot ? ptr : NULL;
 }
 
-static void release_test_pair(const PeoFrameCtx *ctx, PeoEntityRef driver,
-                              uint32_t slot, PeoEntityRef vehicle) {
-    /* SET_*_AS_NO_LONGER_NEEDED 归还脚本所有权，不删车、不清乘员任务。 */
-    if (resolve_driver(ctx, driver, slot)) peo_ped_set_no_longer_needed(driver);
-    if (peo_ref_valid(vehicle) && peo_ent_exists(vehicle) && peo_resolve_entity_ref(&vehicle))
-        peo_veh_set_no_longer_needed(vehicle);
-}
-
-static void drop_track(const PeoFrameCtx *ctx, PursuitTrack *t) {
-    if (peo_ref_valid(t->test_vehicle)) {
-        peo_logf("[PursuitDispatch] 归还测试车和司机 slot=0x%X incident=0x%X elapsed=%ums",
-                 t->slot, t->incident, t->elapsed_ms);
-        release_test_pair(ctx, t->ref, t->slot, t->test_vehicle);
-    }
+static void drop_track(PursuitTrack *t) {
     peo_memset(t, 0, sizeof(*t));
 }
 
-/* 失败时归还未交付的实体，成功时所有权已转给对应的追捕记录。 */
-static void finish_test(const PeoFrameCtx *ctx, const char *message) {
-    if (g_test.stage == TEST_IDLE) return;
-    if (ctx && ctx->player_valid) {
-        peo_async_ped_cancel(&g_test.spawn);
-        peo_async_veh_release(&g_test.veh_load);
-        release_test_pair(ctx, g_test.driver, g_test.driver_slot, g_test.vehicle);
-        if (message) peo_hud_show_text(message);
-    }
-    peo_memset(&g_test, 0, sizeof(g_test));
-}
-
 void mod_pursuit_shutdown(const PeoFrameCtx *ctx) {
-    /* 读档期间不能调用原生释放函数。保留请求，等有效世界恢复时由 check_player 收回。 */
-    if (!ctx || !ctx->player_valid) {
-        g_pursuit_player = (PeoEntityRef){0};
-        return;
-    }
-    finish_test(ctx, NULL);
-    for (int i = 0; i < PURSUIT_MAX_TRACKS; ++i)
-        if (peo_ref_valid(g_tracks[i].ref)) drop_track(ctx, &g_tracks[i]);
+    (void)ctx;
     mod_pursuit_init();
 }
 
@@ -262,211 +198,30 @@ int mod_pursuit_tracking(PeoEntityRef ref, uint32_t incident) {
 }
 
 static PursuitTrack *begin_pursuit(const PeoFrameCtx *ctx, const PeoConfig *cfg, PeoEntityRef ref,
-                                   uint32_t slot, uint32_t incident, PeoVec3 pos, PeoEntityRef vehicle,
-                                   int test_driver) {
+                                   uint32_t slot, uint32_t incident, PeoVec3 pos, PeoEntityRef vehicle) {
     PursuitTrack *t = find_track((PeoEntityRef){0});
     if (!t) return NULL;
-    /* 测试入口会直接生成逃逸司机。搜索期间只保留原始报案和首条驾驶指令。 */
-    int pursuing = peo_law_has_incident(incident) && peo_law_police_sight(ctx, ref, incident);
-    if (!pursuing && !test_driver) return NULL;
-    int sent = pursuing && cfg->pursuit_dispatch_initial &&
+    if (!peo_law_has_incident(incident) || !peo_law_police_sight(ctx, ref, incident)) return NULL;
+    int sent = cfg->pursuit_dispatch_initial &&
                peo_law_pursuit_dispatch(ctx, ref, pos, incident, 1);
     /* 派警可能同步换案或让司机离车。下发驾驶任务前重取状态。 */
     void *actor = resolve_driver(ctx, ref, slot);
     void *law = actor ? peo_get_c4a(slot) : NULL;
-    if (!peo_c4a_owned_by(law, actor) ||
-        (peo_law_has_incident(incident) && incident != peo_c4a_get_incident_id(law))) return NULL;
+    if (!peo_c4a_owned_by(law, actor) || incident != peo_c4a_get_incident_id(law)) return NULL;
     int stars = peo_c4a_get_wanted_level(law);
-    if ((!test_driver && (stars < 1 || stars < cfg->pursuit_min_stars)) ||
+    if (stars < 1 || stars < cfg->pursuit_min_stars ||
         peo_is_gang_member_slot(slot) || peo_is_suspect_in_arrest_session(slot) ||
         peo_ent_is_dead(ref) || peo_ped_is_fatally_injured(ref) ||
         peo_ped_is_cuffed(ref) || peo_ped_is_being_arrested(ref) ||
         (peo_ref_valid(vehicle) && driver_state(ref, vehicle) != DRIVER_CONFIRMED)) return NULL;
     *t = (PursuitTrack){.ref = ref, .slot = slot, .incident = incident, .requests = (uint32_t)sent,
                         .base_stars = stars >= 1 && stars <= 5 ? (uint8_t)stars : 0,
-                        .paused = pursuing ? PURSUING : SUSPENDED,
-                        .confirmed_driver = !test_driver && peo_ref_valid(vehicle),
+                        .paused = PURSUING, .confirmed_driver = peo_ref_valid(vehicle),
                         .last_ms = ctx->now_ms, .next_dispatch_ms = next_dispatch_delay_ms(cfg, sent, !sent)};
     if (cfg->pursuit_escape_task) maintain_escape(ctx, cfg, t, vehicle);
     peo_logf("[PursuitDispatch] 开始追捕 slot=0x%X incident=0x%X next=%ums t=%u",
              slot, incident, t->next_dispatch_ms, ctx->now_ms);
     return t;
-}
-
-static void request_test_car(uint32_t now) {
-    unsigned i = (g_test.model_index + g_test.retries) % TEST_MODEL_COUNT;
-    peo_async_veh_start(&g_test.veh_load, g_pur_test_vehs[i], g_test.pos, g_test.heading_rad, now);
-}
-
-int mod_pursuit_spawn_test(const PeoFrameCtx *ctx) {
-    if (!ctx || !ctx->player_valid || ctx->mission_suspended || !peo_ctrl() ||
-        !peo_ctrl()->cfg.pursuit_enabled) return 0;
-    check_player(ctx);
-    if (g_test.stage != TEST_IDLE) return 0;
-    uint64_t model = peo_pick_loaded_civilian_model(ctx);
-    if (!model || mod_pursuit_active_count() >= PURSUIT_MAX_TRACKS) {
-        peo_hud_show_text("测试追捕: 无可用平民模型或追捕已满");
-        return 0;
-    }
-    float heading = peo_ent_heading(ctx->player_ref);
-    /* 引擎的玩家朝向、道路节点和创建参数均为弧度，只有本地三角函数接收角度。 */
-    if (!(heading >= -6.283186f && heading <= 6.283186f)) return 0;
-    float s, c;
-    peo_sincosf_deg(heading * 57.2957795f, &s, &c);
-    const PeoConfig *cfg = &peo_ctrl()->cfg;
-    float dist = cfg->pursuit_test_distance;
-    if (!(dist >= 6.f && dist <= 60.f)) dist = 16.f;
-    PeoVec3 forward = {ctx->player_pos.x - s * dist, ctx->player_pos.y + c * dist, ctx->player_pos.z};
-    PeoVec3 road;
-    float road_heading;
-    if (!cfg->pursuit_test_snap_road || !peo_path_closest_veh_node(forward, &road, &road_heading) ||
-        !(road_heading >= -6.283186f && road_heading <= 6.283186f) ||
-        !(peo_dist_sq(road, ctx->player_pos) <= 3600.0f && peo_dist_sq(road, ctx->player_pos) >= 36.0f)) {
-        road = forward;
-        road_heading = heading;
-    }
-    g_test.stage = TEST_LOAD_CAR;
-    g_test.started_ms = g_test.stage_ms = ctx->now_ms;
-    g_test.ped_model_key = model;
-    g_test.pos = road;
-    g_test.heading_rad = road_heading;
-    g_test.model_index = peo_rand_u32() % TEST_MODEL_COUNT;
-    request_test_car(ctx->now_ms);
-    return 1;
-}
-
-static void load_test_car(const PeoFrameCtx *ctx) {
-    PeoEntityRef vehicle = {0};
-    int rc = peo_async_veh_poll(&g_test.veh_load, ctx->now_ms, &vehicle);
-    if (!rc) return;
-    /* 已入队的车可能在超时后才出现，不能再派另一辆。 */
-    int submitted = g_test.veh_load.submitted || rc == 1;
-    if (rc == 1 && peo_ref_valid(vehicle) && peo_ent_exists(vehicle)) {
-        if (peo_veh_seat_count(vehicle) > 0 && !peo_ref_valid(peo_veh_ped_in_seat(vehicle, -1))) {
-            g_test.vehicle = vehicle;
-            peo_ent_set_mission(vehicle, 1);
-            peo_veh_set_on_ground(vehicle);
-            peo_veh_set_engine_on(vehicle, 1);
-            peo_async_veh_release(&g_test.veh_load);
-            g_test.stage = TEST_REQUEST_DRIVER;
-            g_test.stage_ms = ctx->now_ms;
-            return;
-        }
-        peo_veh_set_no_longer_needed(vehicle);
-    }
-    peo_async_veh_release(&g_test.veh_load);
-    if (submitted) finish_test(ctx, "测试追捕: 未确认可用车辆");
-    else if (++g_test.retries < TEST_MODEL_COUNT) request_test_car(ctx->now_ms);
-    else finish_test(ctx, "测试追捕: 无法生成车辆，请到马路附近重试");
-}
-
-static void step_pursuit_test_spawn(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
-    if (g_test.stage == TEST_IDLE) return;
-    uint32_t elapsed = ctx->now_ms - g_test.stage_ms;
-    /* 最晚到第四款车型才成功时，仍需留出确认车辆、请求司机和入座的时间。 */
-    if (ctx->now_ms - g_test.started_ms >= 70000U ||
-        (g_test.stage != TEST_LOAD_CAR && elapsed >= 8000U) ||
-        (g_test.stage == TEST_CHECK_SEAT && elapsed >= 1500U)) {
-        finish_test(ctx, "测试追捕: 生成车辆、司机或入座超时");
-        return;
-    }
-    if (g_test.stage == TEST_LOAD_CAR) {
-        load_test_car(ctx);
-        return;
-    }
-    PeoEntityRef vehicle = g_test.vehicle;
-    if (!peo_ent_exists(vehicle) || peo_ent_is_dead(vehicle)) {
-        finish_test(ctx, "测试追捕: 车辆已失效");
-        return;
-    }
-    if (g_test.stage == TEST_REQUEST_DRIVER) {
-        PeoVec3 pos = peo_ent_coords(vehicle);
-        pos.x += 2.5f;
-        int rc = peo_async_ped_start(&g_test.spawn, ctx, g_test.ped_model_key, pos, g_test.heading_rad, 3U, 2U);
-        if (rc < 0) finish_test(ctx, "测试追捕: 无法请求司机");
-        else if (rc == 1) {
-            g_test.stage = TEST_WAIT_DRIVER;
-            g_test.stage_ms = ctx->now_ms;
-        }
-        return; /* 忙时保留请求状态，下帧重新申请。 */
-    }
-    if (g_test.stage == TEST_WAIT_DRIVER) {
-        void *ptr = NULL;
-        PeoEntityRef driver = {0};
-        int rc = peo_async_ped_poll(&g_test.spawn, ctx, &driver, &ptr);
-        if (!rc) return;
-        if (rc < 0 || !ptr || !peo_ref_valid(driver) || !peo_ent_exists(driver) ||
-            peo_ref_equal(driver, ctx->player_ref) || peo_ref_equal(driver, ctx->partner_ref) ||
-            peo_resolve_entity_ref(&driver) != ptr) {
-            finish_test(ctx, "测试追捕: 无法确认司机身份");
-            return;
-        }
-        g_test.driver_slot = peo_entity_slot(ptr);
-        if (!g_test.driver_slot || peo_ped_is_cop_fast(ptr, driver)) {
-            finish_test(ctx, "测试追捕: 司机槽位无效");
-            return;
-        }
-        g_test.driver = driver;
-        peo_ent_set_mission(driver, 1);
-        g_test.stage = TEST_CHECK_SEAT;
-        g_test.stage_ms = ctx->now_ms;
-    }
-    PeoEntityRef driver = g_test.driver;
-    if (!resolve_driver(ctx, driver, g_test.driver_slot) || peo_ent_is_dead(driver) ||
-        peo_ped_is_fatally_injured(driver) || peo_ped_incapacitated(ctx, driver)) {
-        finish_test(ctx, "测试追捕: 司机已失效");
-        return;
-    }
-    /* 驾驶位和司机的载具引用可能跨帧更新。单边已确认时只等回执，绝不挤走其他乘员。 */
-    PeoEntityRef occupant = peo_veh_ped_in_seat(vehicle, -1);
-    int in_vehicle = peo_ped_is_in_any_vehicle(driver);
-    PeoEntityRef current = in_vehicle ? peo_ped_get_vehicle(driver) : (PeoEntityRef){0};
-    if ((peo_ref_valid(occupant) && !peo_ref_equal(occupant, driver)) ||
-        (peo_ref_valid(current) && !peo_ref_equal(current, vehicle))) {
-        finish_test(ctx, "测试追捕: 驾驶位已占用");
-        return;
-    }
-    if (!peo_ref_valid(occupant) || !peo_ref_valid(current)) {
-        if (!peo_ref_valid(occupant) && !in_vehicle && g_test.seat_attempts < 3 &&
-            (!g_test.seat_attempts || ctx->now_ms - g_test.last_seat_ms >= 500U) &&
-            peo_veh_seat_free(vehicle, -1)) {
-            peo_ped_set_into_vehicle(driver, vehicle, -1);
-            g_test.last_seat_ms = ctx->now_ms;
-            ++g_test.seat_attempts;
-        }
-        return;
-    }
-    PeoVec3 pos = peo_ent_coords(driver);
-    int test_stars = cfg->pursuit_test_stars;
-    if (test_stars < 1 || test_stars > 5) test_stars = 3;
-    if (!find_track((PeoEntityRef){0}) || find_track(driver) ||
-        !peo_law_report(ctx, driver, pos, PEO_CRIME_DISCHARGE_GUN, test_stars, 0)) {
-        finish_test(ctx, "测试追捕: 未请求派警");
-        return;
-    }
-    uint32_t slot = g_test.driver_slot;
-    if (!resolve_driver(ctx, driver, slot)) {
-        finish_test(ctx, "测试追捕: 报警后司机已离开");
-        return;
-    }
-    if (cfg->pursuit_response_mode != PEO_RESPONSE_LEGACY) {
-        /* 显式测试只让新司机起步一次，立刻将车、人交还游戏。 */
-        PursuitTrack test = {.ref = driver, .slot = slot};
-        maintain_escape(ctx, cfg, &test, vehicle);
-        finish_test(ctx, "测试追捕: 已交给原生调度");
-        return;
-    }
-    PursuitTrack *t = begin_pursuit(ctx, cfg, driver, slot,
-                                    peo_c4a_get_incident_id(peo_get_c4a(slot)), pos, vehicle, 1);
-    if (!t) {
-        finish_test(ctx, "测试追捕: 司机或案件已变更");
-        return;
-    }
-    if (!cfg->pursuit_escape_task) maintain_escape(ctx, cfg, t, vehicle);
-    t->test_vehicle = vehicle;
-    t->test_logged_ms = ctx->now_ms;
-    g_test.vehicle = g_test.driver = (PeoEntityRef){0};
-    finish_test(ctx, "测试追捕: 已生成驾车逃逸目标");
 }
 
 /* 逃跑标志可能在停下后仍为真。短暂停车或摔倒时暂停计时。 */
@@ -567,15 +322,8 @@ static int update_track(const PeoFrameCtx *ctx, const PeoConfig *cfg, PursuitTra
     void *c4a = peo_get_c4a(t->slot);
     if (!peo_c4a_owned_by(c4a, ptr)) return end_pursuit(ctx, t, "component_lost", 0);
     uint32_t incident = peo_c4a_get_incident_id(c4a);
-    if (peo_law_has_incident(t->incident) && t->incident != incident)
+    if (t->incident != incident)
         return end_pursuit(ctx, t, peo_law_has_incident(incident) ? "case_changed" : "case_removed", 0);
-    /* 测试司机可能先收到出警回执，下一帧才出现案件号。等待时不升星或派车。
-     * 曾经绑定过的案件一旦消失，上面的代际检查立即结束追捕。 */
-    if (!peo_law_has_incident(incident)) {
-        t->paused = SUSPENDED;
-        return ctx->now_ms - t->last_ms < PURSUIT_WAIT_CASE_MS;
-    }
-    t->incident = incident;
     int stars = peo_c4a_get_wanted_level(c4a);
     if (peo_law_case_closed(t->ref, incident)) return end_pursuit(ctx, t, "case_closed", 0);
     if (peo_ent_is_dead(t->ref) || peo_ped_is_fatally_injured(t->ref))
@@ -616,11 +364,6 @@ static int update_track(const PeoFrameCtx *ctx, const PeoConfig *cfg, PursuitTra
     t->seat_pending = 0;
     uint32_t delta = ctx->now_ms - t->last_ms;
     t->last_ms = ctx->now_ms;
-    if (peo_ref_valid(t->test_vehicle) && ctx->now_ms - t->test_logged_ms >= 10000U) {
-        t->test_logged_ms = ctx->now_ms;
-        peo_logf("[PursuitDispatch] 测试追捕 slot=0x%X incident=0x%X stars=%d driving=%d elapsed=%ums next=%ums",
-                 t->slot, incident, stars, peo_ref_valid(vehicle), t->elapsed_ms, t->next_dispatch_ms);
-    }
     /* 由案件模块统一判定本案目击，只有仍可见且正在逃逸才累计追捕时间。 */
     int visible = peo_law_police_sight(ctx, t->ref, incident);
     if (visible && !recovering && cfg->pursuit_escape_task && !peo_ped_is_stunned(t->ref) &&
@@ -733,15 +476,12 @@ static int update_track(const PeoFrameCtx *ctx, const PeoConfig *cfg, PursuitTra
         if (patrols >= 0 && (sent || cfg->debug_log))
             peo_logf("[PursuitDispatch] coverage id=0x%X patrols=%d quota=%u requested=%d retry_ms=%u t=%u",
                      incident, patrols, peo_law_patrol_quota(ctx, cfg, confirmed), sent, delay, ctx->now_ms);
-        if (!sent && peo_ref_valid(t->test_vehicle))
-            peo_logf("[PursuitDispatch] 跳过测试增援 slot=0x%X elapsed=%ums next=%ums",
-                     t->slot, t->elapsed_ms, t->next_dispatch_ms);
     }
     return 1;
 }
 
 /* 观察所有有效案件。补援仅针对自己已确认为同一原案的目标。
- * 失败不扣轮次，同一秒只尝试一人，轮转避免坏句柄阻塞另一案。 */
+ * 每轮最多尝试一人，只有实际派出才启动全局间隔。失败后轮转给下一案。 */
 static void observe_native_pursuits(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
     g_observed_count = 0;
     if (ctx->ped_count <= 0 || ctx->ped_count > PEO_MAX_SCANNED_PEDS) return;
@@ -756,18 +496,21 @@ static void observe_native_pursuits(const PeoFrameCtx *ctx, const PeoConfig *cfg
         if (!p->wanted_level || !peo_law_has_incident(p->incident_id) || !peo_law_eligible(p) ||
             peo_law_case_closed(p->ref, p->incident_id)) continue;
         ++g_observed_count;
+        PeoLawResponse call;
         if (!assist || p->wanted_level < cfg->pursuit_min_stars ||
             !peo_law_case_owned(p->ref, p->incident_id) || !patrol_progress_allow(ctx, p) ||
+            !peo_law_response(p, &call) || !call.visible ||
             !peo_law_police_sight(ctx, p->ref, p->incident_id) || peo_ped_is_cuffed(p->ref) ||
             peo_ped_is_being_arrested(p->ref) || peo_ped_incapacitated(ctx, p->ref) ||
             peo_ped_down_recovery(ctx, p->ref) || peo_ped_is_stunned(p->ref) ||
             peo_ped_is_ragdoll(p->ref)) continue;
         g_assist_cursor = k + 1;
-        g_assist_attempt = ctx->now_ms;
-        g_assist_tried = 1;
         assist = 0;
-        if (peo_law_pursuit_dispatch(ctx, p->ref, p->pos, p->incident_id, 0))
+        if (peo_law_pursuit_dispatch(ctx, p->ref, call.pos, p->incident_id, 0)) {
+            g_assist_attempt = ctx->now_ms;
+            g_assist_tried = 1;
             peo_logf("[Patrol] supplement slot=0x%X id=0x%X t=%u", p->slot, p->incident_id, ctx->now_ms);
+        }
     }
 }
 
@@ -780,8 +523,7 @@ void mod_pursuit_tick(const PeoFrameCtx *ctx) {
     check_player(ctx);
     const PeoConfig *cfg = &ctrl->cfg;
     if (g_response_mode != cfg->pursuit_response_mode) {
-        for (int i = 0; i < PURSUIT_MAX_TRACKS; ++i)
-            if (peo_ref_valid(g_tracks[i].ref)) drop_track(ctx, &g_tracks[i]);
+        peo_memset(g_tracks, 0, sizeof(g_tracks));
         g_response_mode = cfg->pursuit_response_mode;
         g_pursuit_scanned = g_assist_tried = 0;
         g_assist_cursor = g_observed_count = 0;
@@ -790,19 +532,14 @@ void mod_pursuit_tick(const PeoFrameCtx *ctx) {
     if (ctx->mission_suspended) {
         if (g_pursuit_scanned) patrol_progress_reset();
         g_observed_count = 0;
-        finish_test(ctx, NULL);
         g_pursuit_scanned = 0;
         for (int i = 0; i < PURSUIT_MAX_TRACKS; ++i) {
-            if (peo_ref_valid(g_tracks[i].test_vehicle)) drop_track(ctx, &g_tracks[i]);
-            else {
-                g_tracks[i].paused = SUSPENDED;
-                g_tracks[i].slow = 0;
-                g_tracks[i].seat_pending = 0;
-            }
+            g_tracks[i].paused = SUSPENDED;
+            g_tracks[i].slow = 0;
+            g_tracks[i].seat_pending = 0;
         }
         return;
     }
-    step_pursuit_test_spawn(ctx, cfg);
     if (g_response_mode != PEO_RESPONSE_LEGACY) patrol_progress_tick(ctx, cfg);
     uint32_t interval = cfg->pursuit_tick_ms ? cfg->pursuit_tick_ms : 250U;
     if (g_pursuit_scanned && ctx->now_ms - g_pursuit_tick_ms < interval) return;
@@ -840,9 +577,9 @@ void mod_pursuit_tick(const PeoFrameCtx *ctx) {
         int stars = peo_c4a_get_wanted_level(c4a);
         if (stars < 1 || stars < cfg->pursuit_min_stars ||
             p->incident_id != peo_c4a_get_incident_id(c4a)) continue;
-        begin_pursuit(ctx, cfg, p->ref, p->slot, p->incident_id, p->pos, vehicle, 0);
+        begin_pursuit(ctx, cfg, p->ref, p->slot, p->incident_id, p->pos, vehicle);
     }
     support_untracked(ctx, cfg);
     for (int i = 0; i < PURSUIT_MAX_TRACKS; ++i)
-        if (retired & (1U << i)) drop_track(ctx, &g_tracks[i]);
+        if (retired & (1U << i)) drop_track(&g_tracks[i]);
 }

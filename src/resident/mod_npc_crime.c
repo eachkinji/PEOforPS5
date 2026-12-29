@@ -5,11 +5,13 @@
 #include "law_events.h"
 #include "crime_reports.h"
 #include "crime_evidence.h"
+#include "mod_callouts.h"
 
 #define CRIME_TRACK_MAX 24
 #define CRIME_WITNESS_LIMIT_MS 20000U
 #define CRIME_PLAYER_CALL_MS 1000U
 #define CRIME_RECHECK_MS 500U
+#define CRIME_SCAN_GRACE_MS 750U
 #define CRIME_COOLDOWNS 32
 #define CRIME_DEPART_MS 6000U
 #define CRIME_DEPART_DISTANCE 15.f
@@ -18,18 +20,20 @@ enum TrafficWitness { TRAFFIC_CIVILIAN, TRAFFIC_OFFICER, TRAFFIC_DUTY_PLAYER };
 
 typedef struct CrimeWitness {
     PeoEntityRef ref;
-    uint32_t slot, safe_since;
-    uint8_t safe, damaged, idle_on_arrival;
+    const void *actor;
+    uint32_t slot, safe_since, missing_since;
+    uint8_t safe, damaged, idle_on_arrival, missing;
 } CrimeWitness;
 
 typedef struct WitnessReport {
     PeoEntityRef ref, victim, vehicle;
+    const void *actor;
     CrimeWitness witness[4];
     PeoVec3 scene;
-    uint32_t slot, melee_since, wait_since, crime, cop_since, recheck_ms;
+    uint32_t slot, melee_since, wait_since, crime, cop_since, recheck_ms, missing_since;
     uint8_t stars, waiting, seen, already_filed, departed, armed_combat, cop_deferred;
     uint8_t cop_witness; /* enum TrafficWitness，零表示仍需路人证词 */
-    uint8_t player_assault;
+    uint8_t player_assault, missing;
 } WitnessReport;
 
 typedef struct CrimeCooldown {
@@ -60,6 +64,8 @@ static CrimeCooldown g_report_cooldowns[CRIME_COOLDOWNS];
 static PeoEntityRef g_crime_player;
 static uint32_t g_crime_tick_ms, g_reports_total, g_missed_ms;
 static uint8_t g_crime_scanned, g_missed_logged;
+static uint32_t g_capacity_ms;
+static uint8_t g_capacity_logged;
 static uint32_t g_notice_ms;
 static uint8_t g_notice_sent;
 
@@ -79,7 +85,7 @@ void mod_npc_crime_shutdown(const PeoFrameCtx *ctx) {
     pause_reports(ctx);
     peo_memset(g_report_cooldowns, 0, sizeof(g_report_cooldowns));
     g_crime_player = (PeoEntityRef){0};
-    g_notice_sent = g_missed_logged = 0;
+    g_notice_sent = g_missed_logged = g_capacity_logged = 0;
 }
 
 void mod_npc_crime_init(void) {
@@ -96,6 +102,17 @@ int mod_npc_crime_pending(void) {
     return 0;
 }
 
+/* Police observations run before civilian calls. A lower-quality inference
+ * about this same suspect must not erase a surviving first-hand account. */
+void mod_npc_crime_prioritize_testimony(const PeoFrameCtx *ctx) {
+    if (!peo_ref_equal(ctx->player_ref, g_crime_player)) return;
+    for (int i = 0; i < CRIME_TRACK_MAX; ++i) {
+        const WitnessReport *r = &g_reports[i];
+        if (r->waiting && !r->already_filed && ctx->now_ms - r->wait_since <= CRIME_WITNESS_LIMIT_MS)
+            crime_reports_prioritize_testimony(r->ref, r->slot);
+    }
+}
+
 int mod_npc_crime_participant(PeoEntityRef ref) {
     if (!peo_ref_valid(ref)) return 0;
     if (crime_evidence_participant(ref)) return 1;
@@ -108,6 +125,20 @@ int mod_npc_crime_participant(PeoEntityRef ref) {
             if (peo_ref_equal(r->witness[j].ref, ref)) return 1;
     }
     return 0;
+}
+
+int mod_npc_crime_external(const PeoFrameCtx *ctx, int index, uint8_t *stars, uint8_t *visible) {
+    if (!ctx || !stars || !visible || index < 0 || index >= ctx->ped_count ||
+        index >= PEO_MAX_SCANNED_PEDS || !ctx->player_valid || ctx->mission_suspended) return 0;
+    const PeoPedSnap *p = &ctx->peds[index];
+    const PeoControlPage *ctrl = peo_ctrl();
+    if (!ctrl || !p->ptr || !p->slot || !p->wanted_level || p->wanted_level > 5 ||
+        !peo_law_has_incident(p->incident_id) || !peo_law_eligible(p) ||
+        peo_law_case_owned(p->ref, p->incident_id) || peo_law_case_closed(p->ref, p->incident_id) ||
+        peo_ped_incapacitated(ctx, p->ref)) return 0;
+    *stars = p->wanted_level;
+    *visible = (uint8_t)peo_law_position_witnessed(ctx, p, peo_law_sight_source(ctx, p));
+    return 1;
 }
 
 /* 近距识别属于警务逻辑。关闭地图不影响原案增援，也无需重复查询目击来源。 */
@@ -145,9 +176,8 @@ static void update_sightings(const PeoFrameCtx *ctx, PeoControlPage *ctrl, int s
                                       .pos=response.pos, .reported_ms=response.reported_ms,
                                       .stars=bound ? p->wanted_level : response.stars, .seen=response.visible};
         } else {
-            int seen = peo_law_witnessed_now(p) || sight == PEO_SIGHT_NEAR || sight == PEO_SIGHT_PLAYER ||
-                (sight == PEO_SIGHT_NATIVE && peo_law_cop_nearby(ctx, p, cfg->ai_gun_witness_radius));
-            *contact = (CrimeContact){.state=CRIME_CONTACT_EXTERNAL, .pos=p->pos,
+            int seen = peo_law_position_witnessed(ctx, p, sight);
+            *contact = (CrimeContact){.state=CRIME_CONTACT_EXTERNAL, .pos=seen ? p->pos : (PeoVec3){0},
                                       .stars=p->wanted_level, .seen=(uint8_t)seen};
         }
     }
@@ -263,6 +293,9 @@ static int collect_witnesses(const PeoFrameCtx *ctx, const PeoPedSnap *p, Witnes
         float dz = w->pos.z - r->scene.z;
         if (cfg->crime_require_los && !(dz >= -5.f && dz <= 5.f)) { ++blocked; continue; }
         if (!witness_candidate(ctx, w)) continue;
+        /* 两名正在竞速的驾驶员不能互充无关路人。 */
+        if (r->crime == PEO_CRIME_DANGEROUS_DRIVING && w->in_vehicle &&
+            mod_callouts_observation(ctx, w->ref) == CO_RACING) continue;
         if (shot && checked >= GUN_CHECK_LIMIT) { next = (unsigned)i; break; }
         ++checked;
         witness_stage(PEO_STAGE_WITNESS_PICK, p->slot, w->slot);
@@ -276,7 +309,7 @@ static int collect_witnesses(const PeoFrameCtx *ctx, const PeoPedSnap *p, Witnes
         if (!peo_ped_snapshot_current(p)) return 0;
         if (!peo_ped_snapshot_current(w)) continue;
         /* 先取可立即计时的旁观者。受害者或忙碌证人安全后可再报案。 */
-        CrimeWitness candidate = {.ref = w->ref, .slot = w->slot};
+        CrimeWitness candidate = {.ref = w->ref, .slot = w->slot, .actor = w->ptr};
         if (peo_ref_equal(w->ref, r->victim) || peo_ped_is_in_combat(w->ref) ||
             crime_evidence_melee_active(ctx, w) || (!r->player_assault && peo_ped_is_fleeing(w->ref)) ||
             peo_ped_is_ragdoll(w->ref)) {
@@ -345,15 +378,30 @@ static enum WitnessProgress update_witnesses(const PeoFrameCtx *ctx, const PeoPe
         CrimeWitness *caller = &r->witness[j];
         if (!peo_ref_valid(caller->ref)) continue;
         const PeoPedSnap *w = NULL;
+        int replaced = 0;
         for (int i = 0; i < ctx->ped_count; ++i) {
             if (peo_ref_equal(ctx->peds[i].ref, caller->ref)) { w = &ctx->peds[i]; break; }
+            if (ctx->peds[i].slot == caller->slot) replaced = 1;
         }
         witness_stage(PEO_STAGE_WITNESS_SAFE, r->slot, caller->slot);
-        if (!w || w->slot != caller->slot || !(peo_dist_sq(w->pos, r->scene) <= radius * radius) ||
+        /* 人群扫描会短暂漏人。只保留案发时的枪击证词，空窗期间绝不累计安全时间。 */
+        if (!w && !replaced && r->crime == PEO_CRIME_DISCHARGE_GUN) {
+            if (!caller->missing) caller->missing_since = ctx->now_ms;
+            caller->missing = 1;
+            caller->safe = 0;
+            if (ctx->now_ms - caller->missing_since <= CRIME_SCAN_GRACE_MS) {
+                if (progress == NO_WITNESS) progress = WITNESS_BUSY;
+                continue;
+            }
+        }
+        if (!w || w->slot != caller->slot || w->ptr != caller->actor ||
+            (caller->missing && ctx->now_ms - caller->missing_since > CRIME_SCAN_GRACE_MS) ||
+            !(peo_dist_sq(w->pos, r->scene) <= radius * radius) ||
             !witness_candidate(ctx, w) || !(just_observed ? crime_actor_current(w) : witness_available(ctx, w))) {
             *caller = (CrimeWitness){0};
             continue;
         }
+        caller->missing = 0;
         /* 伤害标记可能长期为真。只认新变化，不能清除游戏的记录或一直压住报警。 */
         witness_stage(PEO_STAGE_WITNESS_DAMAGE, r->slot, caller->slot);
         if (!crime_actor_current(p)) return INVALID_ACTOR;
@@ -402,6 +450,19 @@ static void remember_report(const PeoPedSnap *p, uint32_t now) {
         if (now - c->reported_ms > now - oldest->reported_ms) oldest = c;
     }
     *oldest = (CrimeCooldown){.ref = ref, .slot = p->slot, .reported_ms = now, .awaiting_case = 1};
+}
+
+/* 提交返回值无法判定原生系统是否最终受理。只解除同一笔失败报案的冷却，
+ * 不回放旧证词，也不影响已发出派警请求或曾有案号的记录。 */
+void mod_npc_crime_unconfirmed(PeoEntityRef ref, uint32_t slot, uint32_t reported_ms) {
+    for (int i = 0; i < CRIME_COOLDOWNS; ++i) {
+        CrimeCooldown *c = &g_report_cooldowns[i];
+        if (c->awaiting_case && c->slot == slot && peo_ref_equal(c->ref, ref) && c->reported_ms == reported_ms) {
+            peo_logf("[NpcCrimeReport] stage=unconfirmed_release slot=0x%X reported=%u", slot, reported_ms);
+            *c = (CrimeCooldown){0};
+            break;
+        }
+    }
 }
 
 /* 提交、观察到案号和警员到场是不同阶段。这里仅记录回执，不重报。 */
@@ -497,6 +558,7 @@ static enum TrafficWitness police_impact_seen(const PeoFrameCtx *ctx, const PeoC
 static void traffic_impact(const PeoFrameCtx *ctx, const CrimeImpact *hit) {
     const PeoConfig *cfg = &peo_ctrl()->cfg;
     const PeoPedSnap *driver = hit->driver, *victim = hit->victim;
+    mod_callouts_impact(ctx,driver->ref,hit->vehicle);
     int patrol = peo_ref_valid(hit->patrol);
     int police = patrol || (victim && victim->is_cop);
     if (police) {
@@ -541,6 +603,7 @@ static void traffic_impact(const PeoFrameCtx *ctx, const CrimeImpact *hit) {
 }
 
 static int report_enabled(const PeoConfig *cfg, const WitnessReport *r) {
+    if (r->crime == PEO_CRIME_DANGEROUS_DRIVING) return cfg->callout_mask & (1U << CO_VEHICLE);
     if (peo_ref_valid(r->vehicle)) return cfg->crime_report_hit_and_run;
     if (r->crime == PEO_CRIME_CARJACK) return cfg->crime_report_carjack;
     if (r->crime == PEO_CRIME_DISCHARGE_GUN) return cfg->crime_report_shooting;
@@ -553,6 +616,7 @@ static int begin_testimony(const PeoFrameCtx *ctx, const PeoPedSnap *p,
     witness_stage(PEO_STAGE_WITNESS_PICK, p->slot, 0);
     event->scene = p->pos;
     event->slot = p->slot;
+    event->actor = p->ptr;
     if (!event->cop_witness && (!civilians || !collect_witnesses(ctx, p, event, radius, NULL)))
         return 0;
     event->waiting = 1;
@@ -560,20 +624,30 @@ static int begin_testimony(const PeoFrameCtx *ctx, const PeoPedSnap *p,
     return 1;
 }
 
-/* 原证人全部失能时，后到的路人只能目击仍在发生的同一场袭击。
- * 从这次目击独立计时，不能把旧证人已等的时间或玩家的旧伤转给路人。 */
-static int recheck_assault(const PeoFrameCtx *ctx, const PeoPedSnap *p, WitnessReport *r,
-                           const CrimeEvidence *attack, float radius) {
-    if (!r->player_assault || ctx->now_ms - r->recheck_ms < CRIME_RECHECK_MS) return 0;
-    PeoEntityRef victim;
-    if (attack && !attack->shooting) victim = attack->victim;
-    else if (!crime_evidence_melee(ctx, p, &victim)) return 0;
-    if (!peo_ref_equal(victim, ctx->player_ref) || !peo_ref_equal(victim, r->victim)) return 0;
+/* 首次换证人不延后，避免刚开火就失去唯一证人时漏掉下一枪。连续复查仍限频。 */
+static int shot_recheck_due(const WitnessReport *r, uint32_t now) {
+    return now != r->wait_since &&
+           (r->recheck_ms == r->wait_since || now - r->recheck_ms >= CRIME_RECHECK_MS);
+}
+
+/* 后到的路人只能目击新枪击或仍在发生的袭击，不能继承旧计时或玩家的旧伤。 */
+static int recheck_attack(const PeoFrameCtx *ctx, const PeoPedSnap *p, WitnessReport *r,
+                          const CrimeEvidence *attack, float radius) {
+    if (r->crime == PEO_CRIME_DISCHARGE_GUN) {
+        if (!shot_recheck_due(r, ctx->now_ms) ||
+            (!(attack && attack->shooting) && !crime_evidence_shooting(ctx, p))) return 0;
+    } else {
+        if (!r->player_assault || ctx->now_ms - r->recheck_ms < CRIME_RECHECK_MS) return 0;
+        PeoEntityRef victim;
+        if (attack && !attack->shooting) victim = attack->victim;
+        else if (!crime_evidence_melee(ctx, p, &victim)) return 0;
+        if (!peo_ref_equal(victim, ctx->player_ref) || !peo_ref_equal(victim, r->victim)) return 0;
+        float range = peo_ctrl()->cfg.crime_melee_range;
+        if (!(peo_dist_sq(p->pos, ctx->player_pos) <= range * range) || crime_evidence_defense(ctx, p)) return 0;
+    }
     r->recheck_ms = ctx->now_ms;
-    float range = peo_ctrl()->cfg.crime_melee_range;
-    if (!(peo_dist_sq(p->pos, ctx->player_pos) <= range * range) || crime_evidence_defense(ctx, p)) return 0;
-    WitnessReport fresh = {.ref = p->ref, .slot = p->slot, .scene = p->pos, .crime = r->crime,
-                           .stars = r->stars, .victim = victim, .player_assault = 1,
+    WitnessReport fresh = {.ref = p->ref, .slot = p->slot, .actor = p->ptr, .scene = p->pos, .crime = r->crime,
+                           .stars = r->stars, .victim = r->victim, .player_assault = r->player_assault,
                            .waiting = 1, .wait_since = ctx->now_ms, .recheck_ms = ctx->now_ms};
     if (!collect_witnesses(ctx, p, &fresh, radius, r)) return 0;
     *r = fresh;
@@ -606,6 +680,7 @@ static void notify_report(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Wi
     const char *message = zh ? "他人犯罪行为已上报" : "NPC Crime Reported";
     if (cfg->crime_notify_detail) {
         if (peo_ref_valid(r->vehicle)) message = zh ? "已报案 · 肇事逃逸" : "NPC hit-and-run reported";
+        else if (r->crime == PEO_CRIME_DANGEROUS_DRIVING) message = zh ? "已报案 · 危险驾驶" : "Dangerous driving reported";
         else if (r->crime == PEO_CRIME_CARJACK) message = zh ? "已报案 · 抢劫车辆" : "NPC carjacking reported";
         else if (r->crime == PEO_CRIME_DISCHARGE_GUN) message = zh ? "已报案 · 开枪" : "NPC gunfire reported";
         else if (r->armed_combat) message = zh ? "已报案 · 持枪交战" : "NPC shootout reported";
@@ -624,10 +699,44 @@ static int armed_fight(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
            !crime_evidence_shooting(ctx, p) && !peo_ped_is_fleeing(p->ref);
 }
 
+#include "crime_driving.h"
+
+static int shot_upgrade(const WitnessReport *r, const PeoConfig *cfg) {
+    return !r->waiting || r->stars < cfg->crime_stars_shooting ||
+           (r->crime == PEO_CRIME_ASSAULT_ARMED && r->stars == cfg->crime_stars_shooting);
+}
+
+/* 扫描间单发射击也须当帧取证。已有人安全等候时，连发不重复处理整组证人。 */
+static int check_between_scans(const WitnessReport *r, const PeoConfig *cfg,
+                               const CrimeEvidence *attack, const PeoFrameCtx *ctx) {
+    if (!r || r->already_filed) return 0;
+    if (!r->waiting) return 1;
+    if (!attack->shooting) return 0;
+    if (shot_upgrade(r, cfg)) return 1;
+    if (r->crime != PEO_CRIME_DISCHARGE_GUN) return 0;
+    if (ctx->now_ms - r->wait_since > CRIME_WITNESS_LIMIT_MS) return 1;
+    if (!shot_recheck_due(r, ctx->now_ms)) return 0;
+    /* 新一枪可能与原证人死亡、离场或换人同帧。仅用本帧的名单核实
+     * 上次安全的证人是否还在，避免等下次常规扫描时已经错过这枪。 */
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *w = &ctx->peds[i];
+        int at = witness_index(r, w);
+        if (at >= 0 && r->witness[at].safe && r->witness[at].actor == w->ptr &&
+            witness_candidate(ctx, w) &&
+            peo_dist_sq(w->pos, r->scene) <= cfg->crime_gun_witness_radius * cfg->crime_gun_witness_radius)
+            return 0;
+    }
+    return 1;
+}
+
 static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const PeoPedSnap *p,
                           const CrimeEvidence *attack, int civilians) {
     WitnessReport *r = report_slot(p);
     if (!r) return;
+    if ((r->missing && ctx->now_ms - r->missing_since > CRIME_SCAN_GRACE_MS) ||
+        (r->actor && p->ptr != r->actor))
+        *r = (WitnessReport){0};
+    r->missing = 0;
     /* 帧快照之后警方可能已执行现场任务。普通路人也必须在查询开枪、
      * 抢车和近战状态前核对身份，不能仅保护已登记的当事人。 */
     witness_stage(PEO_STAGE_WITNESS_CHECK, p->slot, 0);
@@ -648,10 +757,16 @@ static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Pe
         if (r->seen) return;
         *r = (WitnessReport){0};
     }
+    /* 先淘汰过期证词，不能因此丢掉恰好在该帧发生的新枪击。 */
+    if (r->waiting && r->crime == PEO_CRIME_DISCHARGE_GUN &&
+        ctx->now_ms - r->wait_since > CRIME_WITNESS_LIMIT_MS) {
+        peo_logf("[NpcCrimeReport] source=witness stage=expired slot=0x%X", p->slot);
+        *r = (WitnessReport){0};
+    }
     if (civilians && cfg->crime_report_shooting &&
-        (!r->waiting || r->stars < cfg->crime_stars_shooting) &&
+        shot_upgrade(r, cfg) &&
         ((attack && attack->shooting) || crime_evidence_shooting(ctx, p))) {
-        /* 等待轻案时又开枪，重取枪击现场的目击者。无人看见则保留原证词和计时。 */
+        /* 等待轻案或同星持械案时又开枪，另取枪击证词。无人看见则保留原证词和计时。 */
         WitnessReport shot = {.ref = p->ref, .crime = PEO_CRIME_DISCHARGE_GUN,
                               .stars = cfg->crime_stars_shooting};
         if (!recently_reported(p, ctx->now_ms) && peo_ped_is_human(p->ref) &&
@@ -717,7 +832,7 @@ static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Pe
         progress = update_witnesses(ctx, p, r, radius, &ready);
         witness_stage(PEO_STAGE_WITNESS_SAFE, p->slot, 0);
         if ((progress == WITNESS_BUSY || progress == NO_WITNESS) &&
-            recheck_assault(ctx, p, r, attack, radius)) {
+            recheck_attack(ctx, p, r, attack, radius)) {
             age = 0;
             progress = update_witnesses(ctx, p, r, radius, &ready);
         }
@@ -751,7 +866,8 @@ static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Pe
         .source = r->cop_witness == TRAFFIC_DUTY_PLAYER ? CR_DUTY :
                   r->cop_witness ? CR_OFFICER : CR_CIVILIAN,
         .scene = r->scene, .crime = r->crime, .stars = r->stars,
-        .seen_ms = r->wait_since, .testimony = 1, .victim = r->victim
+        .seen_ms = r->wait_since, .testimony = 1, .victim = r->victim,
+        .observed_driving = r->crime == PEO_CRIME_DANGEROUS_DRIVING
     }, ready);
     if (decision.deferred) { r->seen = 1; return; }
     PeoLawResult result = decision.result;
@@ -769,6 +885,18 @@ static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Pe
              result == PEO_LAW_NATIVE_HANDOFF ? "native" : "unconfirmed");
     peo_set_status("NpcCrimeReport: NPC 报案已提交 (%u星)", (unsigned)r->stars);
     notify_report(ctx, cfg, r);
+}
+
+/* 保留已目击且仍在等待的枪击事件。仍在扫描内但失去资格或槽位复用时立即撤销。 */
+static int keep_absent_shooter(const PeoFrameCtx *ctx, WitnessReport *r) {
+    if (!r->waiting || r->already_filed || r->crime != PEO_CRIME_DISCHARGE_GUN ||
+        ctx->now_ms - r->wait_since > CRIME_WITNESS_LIMIT_MS || peo_law_report_pending(r->ref)) return 0;
+    for (int i = 0; i < ctx->ped_count; ++i)
+        if (ctx->peds[i].slot == r->slot || peo_ref_equal(ctx->peds[i].ref, r->ref)) return 0;
+    if (!r->missing) r->missing_since = ctx->now_ms;
+    r->missing = 1;
+    for (size_t i = 0; i < sizeof(r->witness) / sizeof(r->witness[0]); ++i) r->witness[i].safe = 0;
+    return ctx->now_ms - r->missing_since <= CRIME_SCAN_GRACE_MS;
 }
 
 void mod_npc_crime_tick(const PeoFrameCtx *ctx) {
@@ -812,23 +940,42 @@ void mod_npc_crime_tick(const PeoFrameCtx *ctx) {
     for (int i = 0; i < ctx->ped_count && peo_law_auto_allowed(ctx, 0); ++i) {
         const PeoPedSnap *p = &ctx->peds[i];
         const CrimeEvidence *attack = crime_evidence_peek(ctx, p);
-        if (!scan) {
-            if (!attack) continue;
-            /* 扫描间的首枪在当帧取证。已在等待的同级事件不重复推进安全计时。 */
-            WitnessReport *cur = report_slot(p);
-            if (!cur || cur->already_filed || (cur->waiting &&
-                (!attack->shooting || cur->stars >= cfg->crime_stars_shooting))) continue;
-        }
+        if (!scan && !attack) continue;
         if (p->wanted_level || peo_law_has_incident(p->incident_id) || !peo_law_eligible(p) ||
-            peo_law_report_pending(p->ref) || crime_reports_direct_pending(p)) continue;
-        observe_crime(ctx, cfg, p, attack, civilians && (!cfg->crime_one_circle || peo_law_auto_allowed(ctx, 1)));
+            peo_law_report_pending(p->ref)) continue;
+        if (attack) {
+            const WitnessReport *prior=report_slot(p);
+            if (!prior) {
+                if (civilians && cfg->debug_log && !crime_reports_offence_pending(p) &&
+                    (!g_capacity_logged || ctx->now_ms-g_capacity_ms>=1000U)) {
+                    g_capacity_logged=1;
+                    g_capacity_ms=ctx->now_ms;
+                    peo_logf("[NpcCrimeReport] stage=capacity slot=0x%X limit=%d shot=%u t=%u",
+                             p->slot, report_capacity(), (unsigned)attack->shooting, ctx->now_ms);
+                }
+                continue;
+            }
+            if (!scan && !check_between_scans(prior, cfg, attack, ctx)) continue;
+        }
+        if (crime_reports_offence_pending(p)) {
+            /* 警员直报仍在准备时，保留原证词的复核。受理前由 offer 保证不会重复提交。 */
+            WitnessReport *cur = report_slot(p);
+            if (!cur || !cur->waiting || cur->already_filed) continue;
+        }
+        int can_call = civilians && (!cfg->crime_one_circle || peo_law_auto_allowed(ctx, 1));
+        if (scan && p->in_vehicle && !attack && (cfg->callout_mask & (1U << CO_VEHICLE)) &&
+            observe_driving(ctx, cfg, p, can_call)) continue;
+        observe_crime(ctx, cfg, p, attack, can_call);
         witness_stage(PEO_STAGE_WITNESS, 0, 0);
     }
     crime_evidence_consume();
     ctrl->tel.script_stage = PEO_STAGE_CRIME;
     if (!scan) return;
+    int allowed = peo_law_auto_allowed(ctx, 0);
+    int hold = allowed && civilians && cfg->crime_report_shooting &&
+               (!cfg->crime_one_circle || peo_law_auto_allowed(ctx, 1));
     for (int j = 0; j < CRIME_TRACK_MAX; ++j) {
-        if (!g_reports[j].seen || !peo_law_auto_allowed(ctx, 0))
+        if (!allowed || (!g_reports[j].seen && !(hold && keep_absent_shooter(ctx, &g_reports[j]))))
             peo_memset(&g_reports[j], 0, sizeof(g_reports[j]));
     }
 }

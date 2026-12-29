@@ -5,9 +5,9 @@
 typedef enum CrimeContactState {
     CRIME_CONTACT_SKIP,       /* 无需读取显示槽 */
     CRIME_CONTACT_HIDE,       /* 已结案、失能或不应显示 */
-    CRIME_CONTACT_PENDING,    /* LAW 已受理，等个人案号。显示临时圈，暂不计入人数 */
+    CRIME_CONTACT_PENDING,    /* LAW 已受理，等个人案号。显示临时圈 */
     CRIME_CONTACT_OWNED,      /* PEO 已确认的个人案件 */
-    CRIME_CONTACT_EXTERNAL    /* 原生案件，保留首次快照作为起点 */
+    CRIME_CONTACT_EXTERNAL    /* 原生案件，没有目击就没有地图起点 */
 } CrimeContactState;
 
 typedef struct CrimeContact {
@@ -17,6 +17,6 @@ typedef struct CrimeContact {
 } CrimeContact;
 
 void crime_search_reset(int remove_handles);
-int  crime_search_tracks(uint32_t slot); /* 包括已计入人数、未分配到蓝圈的 NPC */
+int  crime_search_tracks(uint32_t slot); /* 仅查询已分配的搜索圈 */
 void crime_search_update(const PeoFrameCtx *ctx, const PeoConfig *cfg,
                          const CrimeContact *contacts);

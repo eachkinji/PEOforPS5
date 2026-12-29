@@ -210,7 +210,8 @@ static int stage(Part *part) {
 PeoInstallResult peo_install_phone_app(const char *root, const PeoPhonePackage *app) {
     if (!root || !*root || !app || !app->slug || !app->version ||
         (strcmp(app->slug, "vcpd911") && strcmp(app->slug, "didihit") &&
-         strcmp(app->slug, "peofpv") && strcmp(app->slug, "peobodycam")))
+         strcmp(app->slug, "peofpv") && strcmp(app->slug, "peobodycam") &&
+         strcmp(app->slug, "peoradio")))
         return PEO_INSTALL_ERROR;
     Part parts[PARTS] = {
         { .name = "app.json", .asset = app->manifest },

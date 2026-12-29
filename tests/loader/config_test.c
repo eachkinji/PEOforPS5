@@ -1,14 +1,14 @@
 #include <assert.h>
 #include "config_ini.c"
 
-_Static_assert(PEO_CTRL_VERSION == 13 && offsetof(PeoConfig, vcpd_scanner_mode) == 172 && offsetof(PeoConfig, vcpd_anchor_z_offset) == 12 &&
+_Static_assert(PEO_CTRL_VERSION == 23 && offsetof(PeoConfig, vcpd_scanner_mode) == 172 && offsetof(PeoConfig, vcpd_anchor_z_offset) == 12 &&
                offsetof(PeoConfig, crime_stars_shooting) == 28 && offsetof(PeoConfig, crime_post_circle_cd_ms) == 36 &&
                offsetof(PeoConfig, pursuit_response_mode) == 27 &&
                offsetof(PeoConfig, crime_group_radius) == 60 &&
                offsetof(PeoConfig, crime_blip_radius) == 64 &&
                offsetof(PeoConfig, ai_react_radius) == 84 && offsetof(PeoConfig, arrest_cop_detect_radius) == 144 &&
                offsetof(PeoConfig, crime_fallback_report) == 166 && offsetof(PeoConfig, mission_resume_delay_ms) == 168,
-               "v13 must retain the original 172-byte configuration prefix");
+               "v17 must retain the original 172-byte configuration prefix");
 
 static void check_reference_config(const char *path) {
     PeoConfig cfg;
@@ -85,7 +85,7 @@ static void check_crime_config(const char *path) {
     fputs("[NpcCrimeReport]\nwanted_map_blip_live=1\n", out);
     fclose(out);
     assert(peo_load_ini(path, &cfg, NULL) && cfg.crime_blip_live && cfg.crime_wanted_blip_enabled);
-    _Static_assert(offsetof(PeoConfig, crime_blip_live) + 2 == offsetof(PeoConfig, ambient_min_sec),
+    _Static_assert(offsetof(PeoConfig, crime_blip_live) + 2 == offsetof(PeoConfig, callout_min_sec),
                    "preserve the old config prefix up to the new timers");
     /* Native witness remains retired. The PC single-case option is opt-in. */
     for (int legacy = 0; legacy <= 1; ++legacy) {
@@ -217,14 +217,19 @@ int main(void) {
     }
     FILE *f = fopen(path, "w");
     assert(f);
-    assert(!cfg.ambient_mode && cfg.ambient_min_sec == 45 && cfg.ambient_max_sec == 90);
-    fputs("[RandomCrime]\nmode=2\nmin_quiet_sec=15\nmax_quiet_sec=3600\n", f);
+    assert(cfg.callout_mask == 15 && cfg.callout_min_sec == 75 && cfg.callout_max_sec == 150);
+    fputs("[Callouts]\nmin_quiet_sec=20\nmax_quiet_sec=50\n", f);
     fclose(f);
-    assert(peo_load_ini(path, &cfg, &host) && cfg.ambient_mode == 2 &&
-           cfg.ambient_min_sec == 15 && cfg.ambient_max_sec == 3600);
+    assert(peo_load_ini(path, &cfg, &host) && cfg.callout_min_sec == 20 && cfg.callout_max_sec == 50);
     f = fopen(path, "w");
     assert(f);
-    fputs("[RandomCrime]\nmode=3\nmin_quiet_sec=60\nmax_quiet_sec=30\n", f);
+    fputs("[Callouts]\nfamilies=2\nmin_quiet_sec=15\nmax_quiet_sec=3600\n", f);
+    fclose(f);
+    assert(peo_load_ini(path, &cfg, &host) && cfg.callout_mask == 2 &&
+           cfg.callout_min_sec == 15 && cfg.callout_max_sec == 3600);
+    f = fopen(path, "w");
+    assert(f);
+    fputs("[Callouts]\nfamilies=16\nmin_quiet_sec=60\nmax_quiet_sec=30\n", f);
     fclose(f);
     assert(peo_load_ini(path, &cfg, &host) && !memcmp(&cfg, &def, sizeof(cfg)));
     f = fopen(path, "w");

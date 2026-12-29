@@ -14,8 +14,10 @@ import sys
 
 if __package__:
     from .gen_ps5_natives import parse_header
+    from .resident_budget import LIMIT, require_budget
 else:
     from gen_ps5_natives import parse_header
+    from resident_budget import LIMIT, require_budget
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXT_OFF = 0x485D0
@@ -71,8 +73,8 @@ def check_crime_dependencies(path, text):
         if extra:
             ERRORS.append(f'{path} 超出只读案件接口 {sorted(extra)}')
     if path.name in ("mod_npc_crime.c", "crime_traffic.c") and re.search(
-            r'\b(?:peo_blip_\w+|mod_hud_gfx_set_wanted)\s*\(', text):
-        ERRORS.append(f'{path} 应将通缉圈和星级绘制交给 crime_search')
+            r'\bpeo_blip_\w+\s*\(', text):
+        ERRORS.append(f'{path} 应将通缉圈绘制交给 crime_search')
     if path.name in ("law_dispatch.c", "law_dispatch.h") and re.search(
             r'\b(?:peo_|mod_|NAT_|PS5_|OFF_)\w+|\bPeo\w+', text):
         ERRORS.append(f'{path} 派警计时与预算不应依赖游戏对象')
@@ -82,12 +84,12 @@ def check_crime_dependencies(path, text):
     if path.name == 'crime_reports.c':
         allowed = {'peo_ref_equal', 'peo_ref_valid', 'peo_logf', 'peo_law_auto_allowed',
                    'peo_law_direct_state', 'peo_law_submit_officer', 'peo_law_submit_witness',
-                   'peo_law_submit', 'peo_law_submit_accomplice'}
+                   'peo_law_submit', 'peo_law_submit_accomplice', 'peo_law_submit_exchange'}
         extra = set(re.findall(r'\b((?:peo_|mod_)\w+)\s*\(', text)) - allowed
         if extra:
             ERRORS.append(f'{path} 自动上报只可核对、记录和提交事件 {sorted(extra)}')
     if path.name not in ('law_events.c', 'law_events.h', 'crime_reports.c'):
-        if re.search(r'\bpeo_law_submit(?:_officer|_witness|_accomplice)?\s*\(', text):
+        if re.search(r'\bpeo_law_submit(?:_officer|_witness|_accomplice|_exchange)?\s*\(', text):
             ERRORS.append(f'{path} 自动报案须经 crime_reports')
         if path.name != 'mod_callvcpd.c' and re.search(r'\bpeo_law_submit_manual\s*\(', text):
             ERRORS.append(f'{path} 手动报案仅属于 VCPD')
@@ -134,7 +136,13 @@ def check_task_dependencies(path, text):
         'mod_police_ai.c': {'register_target', 'combat_ped', 'combat_hated', 'gang_run_to',
                             'go_to_entity', 'respond_to'},
         'mod_pursuit.c': {'veh_drive_wander', 'veh_flee_coord'},
-        'mod_ambient_crime.c': {'combat_ped'},
+        'callout_scene.c': {'veh_drive_wander', 'veh_flee_coord', 'veh_drive_to_dest', 'veh_chase',
+                            'gang_run_to', 'gang_face', 'go_to_entity', 'stand_still', 'combat_ped',
+                            'leave_any_vehicle', 'enter_vehicle'},
+        # Player custody and assigned partner have disjoint authority.
+        'duty_field.c': {'gang_run_to', 'veh_flee_coord', 'stand_still', 'hands_up', 'go_to_entity', 'leave_any_vehicle', 'enter_vehicle'},
+        'duty_fleet.c': {'go_to_entity', 'follow_entity_aiming', 'leave_any_vehicle', 'enter_vehicle'},
+        'duty_backup.h': {'veh_drive_to_dest', 'veh_chase', 'leave_any_vehicle', 'go_to_entity'},
         'pursuit_intercept.c': {'veh_drive_to_dest'},
     }
     extra = calls - allowed.get(path.name, set()) - {'can_issue'}
@@ -146,14 +154,17 @@ def check_task_dependencies(path, text):
 
 def check_sources():
     makefile = re.sub(r'\\\n', ' ', read('Makefile'))
-    for module, variable in [('resident', 'RES_SRCS'), ('loader', 'LOADER_SRCS')]:
-        files = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'src' / module).rglob('*.c')}
+    for modules, variable, suffix in [(('resident',), 'RES_SRCS', '*.c'),
+                                      (('loader', 'radio'), 'LOADER_SRCS', '*.c'),
+                                      (('radio',), 'RADIO_CXX_SRCS', '*.cpp')]:
+        files = {p.relative_to(ROOT).as_posix() for module in modules
+                 for p in (ROOT / 'src' / module).rglob(suffix)}
         match = re.search(rf'^{variable}\s*:=\s*([^#\n]+)', makefile, re.M)
         names = Counter(match.group(1).split() if match else [])
         if not names or set(names) != files or any(v != 1 for v in names.values()):
             ERRORS.append(f'Makefile {variable} 清单差异 {sorted(files ^ names.keys())}，'
                           f'重复项 {[k for k, v in names.items() if v > 1]}')
-    paths = sorted(p.relative_to(ROOT) for p in (ROOT / 'src').rglob('*') if p.suffix in ('.h', '.c'))
+    paths = sorted(p.relative_to(ROOT) for p in (ROOT / 'src').rglob('*') if p.suffix in ('.h', '.c', '.cpp'))
     defines = set()
     uses = {}
     forbidden = re.compile(
@@ -317,6 +328,20 @@ def check_reference():
         checks.append((f'CTaskArrestPed #{index}', offset,
                        b'\xe8' + struct.pack('<i', 0x0008DBA0 - (offset + 5))))
     checks.extend((label, offset, bytes.fromhex('55 48 89 E5')) for label, offset in PROLOGUES)
+    # FruitBasket v0.3.7 game table for the look operations. Include complete
+    # instructions only. The collection submit routine is separate from the SDK.
+    look = {key: int(value,16) for key,value in re.findall(
+        r'\b(LOOK_[A-Z]+)\s*=\s*(0x[\dA-Fa-f]+)U', read('src/resident/duty_look.c'))}
+    for key, signature in {
+        'LOOK_APPLY': '554889e5415741564155415453',
+        'LOOK_ALLOC': '554889e5415741564154534883ec10',
+        'LOOK_CAPTURE': '554889e5415741564155415453',
+        'LOOK_REMOVE': '554889e55350837f1000',
+        'LOOK_ADD': '554889e54156534883ec10',
+        'LOOK_FREE': '554889e55350837f1000',
+        'LOOK_COMMIT': '554889e5',
+    }.items():
+        checks.append((key, look[key], bytes.fromhex(signature)))
     # New camera adapters must match the target build independently of the PC API catalogue.
     for name, offset in parse_header(read('src/common/ps5_natives.h')).items():
         if name.startswith(('NAT_CAM_', 'NAT_CLOCK_', 'NAT_SHAPETEST_', 'NAT_ENTITY_GET_ENTITY_BONE_INDEX_BY_NAME',
@@ -340,6 +365,8 @@ def check_embedded():
         SKIPPED.append('缺少已构建的驻留 ELF 或嵌入头文件，未比较构建产物')
         return
     data = elf.read_bytes()
+    used = require_budget(data)
+    print(f'驻留模块页对齐后占用 {used}/{LIMIT} 字节，剩余 {LIMIT-used} 字节')
     text = read(header)
     size = re.search(r'\bg_peo_resident_elf_size\s*=\s*(\d+)U;', text)
     init = re.search(r'\bg_peo_resident_elf\[\][^=]*=\s*\{([^}]*)\}', text, re.S)

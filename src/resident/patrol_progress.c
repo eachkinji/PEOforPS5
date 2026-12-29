@@ -21,6 +21,7 @@ typedef struct PatrolCase {
     PeoEntityRef ref;
     uint32_t slot, incident, sampled, group;
     int32_t law;
+    uint8_t law_current;
     int ped, scene; /* 当前采样索引，跨帧只读身份和计时 */
     PatrolWindow window;
 } PatrolCase;
@@ -34,7 +35,7 @@ typedef struct PatrolUnit {
 
 typedef struct PatrolStats {
     int members, nearby, assigned, first_seen, closing, arrived, dismounted, foot, engaged, stalled;
-    int counted_driver;
+    int counted_driver, driver_closing;
 } PatrolStats;
 
 static struct {
@@ -89,7 +90,8 @@ static void patrol_track(const PeoFrameCtx *ctx, int ped) {
         *c = (PatrolCase){.ref=p->ref, .slot=p->slot, .incident=p->incident_id, .law=law,
                           .window={.last_progress=ctx->now_ms}};
     }
-    if (law >= 0) c->law = law;
+    c->law_current = law >= 0;
+    if (c->law_current) c->law = law;
     c->sampled = ctx->now_ms;
     c->ped = ped;
     c->group = crime_group_scene(p);
@@ -188,6 +190,7 @@ static void patrol_measure(const PeoPedSnap *cop, PeoEntityRef car, const Patrol
     if (d <= 25.f && (!same || (closing && u->distance > 25.f))) ++s->arrived;
     if (closing) {
         ++s->closing;
+        if (mounted) s->driver_closing = 1;
         motion = progress.now;
     }
     if (!fighting && progress.now - motion >= PATROL_STALL_MS) ++s->stalled;
@@ -232,8 +235,11 @@ static void patrol_officer(const PeoFrameCtx *ctx, int index, unsigned *combat_b
 static void patrol_finish(const PeoConfig *cfg, PatrolCase *c) {
     PatrolWindow *w = &c->window;
     const PatrolStats *s = &progress.stats[c->scene];
+    /* An assigned car may chase a faster driver for several blocks without
+     * ever crossing the 25 m arrival radius. Its own verified approach is
+     * a response too. Keep both timers and the no-response retry guard. */
     if (s->closing || s->arrived || s->dismounted || s->engaged) w->last_progress = progress.now;
-    if (s->arrived || s->dismounted || s->engaged) w->waiting = 0;
+    if (s->driver_closing || s->arrived || s->dismounted || s->engaged) w->waiting = 0;
     if (!cfg->debug_log) return;
     /* 保存两次日志之间的瞬时事件。车数、步警和交火仍用本轮快照。 */
     w->seen_events += s->first_seen;
@@ -283,14 +289,24 @@ void patrol_progress_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
     }
 }
 
-static PatrolCase *patrol_record(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
+static PatrolCase *patrol_sample(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
     if (!patrol_world(ctx) || !peo_ref_equal(ctx->player_ref, progress.player) ||
-        !progress.sampled || ctx->now_ms - progress.now > PATROL_PROGRESS_TICK_MS || !patrol_candidate(ctx, p)) return NULL;
+        !progress.sampled || ctx->now_ms - progress.now > PATROL_PROGRESS_TICK_MS || !p) return NULL;
     for (int i = 0; i < progress.count; ++i) {
         PatrolCase *c = &progress.cases[progress.active[i]];
-        if (patrol_matches(c, p)) return c;
+        if (c->sampled == progress.now && patrol_matches(c, p)) return c;
     }
     return NULL;
+}
+
+int32_t patrol_progress_native_case(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
+    const PatrolCase *c = patrol_sample(ctx, p);
+    return c && c->law_current && p->wanted_level ? c->law : -1;
+}
+
+static PatrolCase *patrol_record(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
+    PatrolCase *c = patrol_sample(ctx, p);
+    return c && patrol_candidate(ctx, p) ? c : NULL;
 }
 
 int patrol_progress_allow(const PeoFrameCtx *ctx, const PeoPedSnap *p) {

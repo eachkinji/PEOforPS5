@@ -5,12 +5,12 @@
 #include "mod_hud_gfx.h"
 #include "game_api.h"
 #include "ps5_offsets.h"
-#include "hud_atlas_dds.h"
-#include "bodycam_overlay_dds.h"
+#include "peo_hud_assets.h"
 #include "bodycam_badges.h"
 
-/* Independent 256x256 sheets. Only submit the camera textures during a live feed. */
+/* The HUD and record sheets use 256x256. Text can use a denser atlas. */
 #define PEO_HUD_ATLAS_NAME "peo_hud_atlas6"
+#define PEO_HUD_ATLAS_DDS_SIZE PEO_ASSET_DDS_BYTES
 #define PEO_RECORD_SHEET "peo_rec_136"
 enum { BADGE_PAGES = 4 };
 static const char badge_names[BADGE_PAGES][15] = {
@@ -21,11 +21,10 @@ static const char badge_names[BADGE_PAGES][15] = {
 #define PEO_HUD_RETRY_COOLDOWN_MS 3000U
 #define PEO_HUD_DECODE_POLL_MS 100U
 #define PEO_HUD_DECODE_TIMEOUT_MS 5000U
-_Static_assert(sizeof(g_peo_bodycam_overlay_dds) == PEO_HUD_ATLAS_DDS_SIZE &&
-               sizeof(g_peo_badges_dds) == BADGE_PAGES * PEO_HUD_ATLAS_DDS_SIZE, "Camera sheet format");
+_Static_assert(BADGE_PAGES == PEO_ASSET_DUTY-PEO_ASSET_BADGE, "Badge page count");
 _Static_assert(sizeof(PEO_RECORD_SHEET) <= 15 && sizeof(badge_names[0]) <= 15 &&
                sizeof(PEO_HUD_ATLAS_NAME) <= 15, "Gallery short name includes terminator");
-_Static_assert(sizeof(g_peo_hud_atlas_dds) == 128U + 64U * 64U * 16U, "256x256 BC7 single mip");
+_Static_assert(PEO_HUD_ATLAS_DDS_SIZE == 128U + 64U * 64U * 16U, "256x256 BC7 single mip");
 
 typedef struct GallerySubmitReq {
     uint64_t       dict_key;   /* +0x00 */
@@ -53,13 +52,12 @@ typedef struct HudAtlasSlot {
     uint32_t  last_try_ms;
     uint32_t  last_poll_ms;
     uint32_t  tex_hash;
+    uint16_t  dds_side; /* Per image. The upload buffer is reused after decode. */
     uint64_t  dict_key;
     void     *mgr;
     void     *companion;
     uint8_t  *entries;
 } HudAtlasSlot;
-
-_Static_assert(PEO_MAX_SCANNED_PEDS <= 999, "Wanted count fits three digits");
 
 typedef struct HudVisualState {
     uint8_t  scan_state;
@@ -71,6 +69,8 @@ typedef struct HudVisualState {
     uint8_t  fpv_distance;
     int8_t   fpv_height;
     uint8_t  bodycam_mode, bodycam_vehicle, badge;
+    uint8_t  duty, duty_badge;
+    char id_line[32], route_line[32];
     uint16_t bodycam_index, bodycam_count;
     uint32_t bodycam_source, bodycam_seconds;
     PeoBodycamInfo bodycam;
@@ -79,11 +79,19 @@ typedef struct HudVisualState {
     uint32_t last_draw_ms;
     int32_t  last_write_idx;
     uint32_t last_queue_cnt;
-    uint16_t wanted[PEO_HUD_WANTED_ROWS];
 } HudVisualState;
 
 static HudAtlasSlot   g_atlas, g_camera_sheet, g_badge_sheet[BADGE_PAGES];
 static HudVisualState g_vis;
+
+static unsigned hud_image_side(const HudAtlasSlot *sheet) {
+    return sheet->dds_side ? sheet->dds_side : 256U;
+}
+
+static unsigned hud_image_bytes(const HudAtlasSlot *sheet) {
+    unsigned side=hud_image_side(sheet);
+    return 128U+side*side; /* Single-mip BC7, 16 bytes per 4x4 block. */
+}
 
 static inline int hud_ptr_ok(const void *p) {
     uint64_t v = (uint64_t)(uintptr_t)p;
@@ -208,7 +216,7 @@ static void atlas_try_submit(HudAtlasSlot *sheet, const char *name, const uint8_
     if (!dup_slot && free_slots > 0U && has_track) {
         ((StrAssignFn)(uintptr_t)PS5_VA(PS5_RVA_FN_STR_ASSIGN))(req.eng_str, name);
         req.dds_ptr  = dds;
-        req.dds_size = PEO_HUD_ATLAS_DDS_SIZE;
+        req.dds_size = peo_dds_bytes(dds);
         req.flag24   = 1U;
         req.flag28   = 1U;
         rc = ((SubmitFn)(uintptr_t)PS5_VA(PS5_RVA_FN_GALLERY_SUBMIT))(mgr, &out_idx, &req);
@@ -219,6 +227,7 @@ static void atlas_try_submit(HudAtlasSlot *sheet, const char *name, const uint8_
     lock_drop(native_lock);
 
     if (rc == 4 && out_idx >= 0 && (uint32_t)out_idx < PEO_HUD_GALLERY_SLOTS) {
+        sheet->dds_side  = (uint16_t)peo_dds_side(dds);
         sheet->submitted = 1U;
         sheet->ready     = 0U;
         sheet->owned     = 1U;
@@ -293,13 +302,13 @@ static int sheet_ready(HudAtlasSlot *sheet, const char *name, const uint8_t *dds
              * early blocks every retry on the duplicate dictionary key. */
             if (worker == 0U && retire == 0U && e[0x105U] == 1U &&
                 *(const uint32_t *)(e + 0xFCU) == (uint32_t)sheet->slot_idx &&
-                *(const uint32_t *)(e + 0xA0U) == PEO_HUD_ATLAS_DDS_SIZE) {
+                *(const uint32_t *)(e + 0xA0U) == hud_image_bytes(sheet)) {
                 e[0x104U] = 1U;
             }
             decode_failed = e[0x104U] != 0U;
         } else {
             ready_now = still_owned && st == 9U && worker == 0U && retire == 0U &&
-                        kind == 2U && fmt == 0x62U && w == 256U && h == 256U && mips == 1U &&
+                        kind == 2U && fmt == 0x62U && w == hud_image_side(sheet) && h == w && mips == 1U &&
                         hud_ptr_ok(tex) && txdstore_has_key(sheet->dict_key) == 1;
         }
     }
@@ -354,7 +363,7 @@ static void atlas_retire(HudAtlasSlot *sheet, const uint8_t *dds) {
             if (*(const uint32_t *)(e + 0xFCU) == (uint32_t)sheet->slot_idx &&
                 *(const uint64_t *)(e + 0x08U) == sheet->dict_key &&
                 *(const uint8_t *const *)(e + 0x98U) == dds &&
-                *(const uint32_t *)(e + 0xA0U) == PEO_HUD_ATLAS_DDS_SIZE &&
+                *(const uint32_t *)(e + 0xA0U) == hud_image_bytes(sheet) &&
                 e[0x105U] == 1U && st >= 6U && st <= 9U &&
                 *(const uint32_t *)(e + 0xF8U) == 0U &&
                 e[0x104U] == 0U) {
@@ -369,23 +378,63 @@ static void atlas_retire(HudAtlasSlot *sheet, const uint8_t *dds) {
     peo_memset(sheet, 0, sizeof(*sheet));
 }
 
+#include "hud_asset_cache.h"
+#include "hud_frame_budget.h"
+#include "hud_bodycam.h"
+#include "hud_duty.h"
+#include "hud_dispatch.h"
+#include "hud_radio.h"
+
 static int atlas_ensure_ready(uint32_t now_ms) {
-    return sheet_ready(&g_atlas, PEO_HUD_ATLAS_NAME, g_peo_hud_atlas_dds, now_ms);
+    return hud_sheet_ready(&g_atlas, PEO_HUD_ATLAS_NAME, PEO_ASSET_HUD, now_ms);
+}
+
+/* Use otherwise idle frames to stage the two sheets that gate Radio, then
+ * the other base glyphs. Never replace or queue ahead of an active request.
+ * Extra caption pages still load only when a live line needs them. */
+static void hud_warm_radio(uint32_t now) {
+    if (!intel.enabled || hud_fetch.ticket) return;
+    if (!g_atlas.ready && !atlas_ensure_ready(now)) return;
+    if (hud_bank(PEO_ASSET_DUTY)->pending) return;
+    for (unsigned j=0;j<DUTY_SHEETS;++j) {
+        unsigned i=j==0 ? 0 : j==1 ? DUTY_SHEETS-1 : j-1;
+        if (dispatch_sheets[i].ready) continue;
+        hud_sheet_ready(&dispatch_sheets[i],dispatch_names[i],PEO_ASSET_DUTY+i,now);
+        if (hud_fetch.ticket || dispatch_sheets[i].submitted) return;
+    }
 }
 
 void mod_hud_gfx_init(void) {
+    mod_hud_radio_update(NULL);
+    mod_hud_radio_intel(NULL,0);
+    peo_memset(radio_sheets, 0, sizeof(radio_sheets));
+    hud_cache_reset();
+    peo_memset(dispatch_sheets, 0, sizeof(dispatch_sheets));
+    mod_hud_gfx_panel(NULL);
     peo_memset(&g_atlas, 0, sizeof(g_atlas));
     peo_memset(&g_camera_sheet, 0, sizeof(g_camera_sheet));
     peo_memset(g_badge_sheet, 0, sizeof(g_badge_sheet));
     peo_memset(&g_vis, 0, sizeof(g_vis));
+    g_vis.last_write_idx=-1;
+    hud_frames=(HudFrameStats){0};
+    hud_pressure_reset();
 }
 
 void mod_hud_gfx_invalidate(void) {
     /* A reload may keep the same gallery manager but recycle its slots.
      * Recheck our slot on the next draw. Borrowed textures need a fresh
      * store lookup and must never be retired by this module. */
-    for (unsigned i = 0; i < BADGE_PAGES + 2; ++i) {
-        HudAtlasSlot *sheet = i == 0 ? &g_atlas : i == 1 ? &g_camera_sheet : &g_badge_sheet[i-2];
+    hud_frame_flush();
+    hud_pressure_reset();
+    g_vis.last_write_idx=-1;
+    mod_hud_gfx_panel(NULL);
+    mod_hud_radio_update(NULL);
+    mod_hud_radio_intel(NULL,0);
+    for (unsigned i = 0; i < BADGE_PAGES + DUTY_SHEETS + RADIO_SHEETS + 2; ++i) {
+        HudAtlasSlot *sheet = i == 0 ? &g_atlas : i == 1 ? &g_camera_sheet :
+            i < BADGE_PAGES+2 ? &g_badge_sheet[i-2] :
+            i < BADGE_PAGES+DUTY_SHEETS+2 ? &dispatch_sheets[i-BADGE_PAGES-2] :
+            &radio_sheets[i-BADGE_PAGES-DUTY_SHEETS-2];
         if (sheet->owned) {
             sheet->ready = 0U;
             sheet->polled = 0U;
@@ -399,15 +448,20 @@ void mod_hud_gfx_invalidate(void) {
     g_vis.call_phase_ms = 0U;
     mod_hud_gfx_set_fpv(PEO_HUD_FPV_NONE, 0, 0);
     mod_hud_gfx_set_bodycam(PEO_HUD_BODYCAM_NONE, 0, 0, 0, 0, 0, (PeoBodycamInfo){0});
-    peo_memset(g_vis.wanted, 0, sizeof(g_vis.wanted));
+    g_vis.duty = 0;
 }
 
 void mod_hud_gfx_shutdown(void) {
     mod_hud_gfx_invalidate();
+    hud_cache_reset();
+    for (unsigned i = 0; i < RADIO_SHEETS; ++i)
+        atlas_retire(&radio_sheets[i], hud_bytes(PEO_ASSET_RADIO+i));
+    for (unsigned i = 0; i < DUTY_SHEETS; ++i)
+        atlas_retire(&dispatch_sheets[i], hud_bytes(PEO_ASSET_DUTY+i));
     for (unsigned i = 0; i < BADGE_PAGES; ++i)
-        atlas_retire(&g_badge_sheet[i], g_peo_badges_dds[i]);
-    atlas_retire(&g_camera_sheet, g_peo_bodycam_overlay_dds);
-    atlas_retire(&g_atlas, g_peo_hud_atlas_dds);
+        atlas_retire(&g_badge_sheet[i], hud_bytes(PEO_ASSET_BADGE+i));
+    atlas_retire(&g_camera_sheet, hud_bytes(PEO_ASSET_CAMERA));
+    atlas_retire(&g_atlas, hud_bytes(PEO_ASSET_HUD));
 }
 
 void mod_hud_gfx_set_scan(PeoHudScanState state, float progress, uint8_t color_mode) {
@@ -451,16 +505,9 @@ void mod_hud_gfx_set_bodycam(unsigned mode, unsigned source_id, unsigned index, 
     g_vis.bodycam = info;
 }
 
-void mod_hud_gfx_set_wanted(unsigned stars, unsigned count) {
-    if (!stars || stars > PEO_HUD_WANTED_ROWS) return;
-    g_vis.wanted[stars-1U] = count > PEO_MAX_SCANNED_PEDS ? PEO_MAX_SCANNED_PEDS : (uint16_t)count;
-}
-
 int mod_hud_gfx_is_active(void) {
-    if (g_vis.scan_state || g_vis.call_state || g_vis.fpv_mode || g_vis.bodycam_mode) return 1;
-    for (unsigned i = 0; i < PEO_HUD_WANTED_ROWS; ++i)
-        if (g_vis.wanted[i]) return 1;
-    return 0;
+    return radio_hud.pages || card_pages || dispatch_draw.active || g_vis.duty ||
+           g_vis.scan_state || g_vis.call_state || g_vis.fpv_mode || g_vis.bodycam_mode;
 }
 
 static void draw_quad(float x, float y, float w, float h, float rot,
@@ -540,7 +587,7 @@ static void draw_count_glyph(unsigned index, float x, float y) {
               u/256.f, v/256.f, (u + 12.f)/256.f, (v + 16.f)/256.f);
 }
 
-/* 镜头信息和扫描、通话、通缉行共用图集。位置及图块大小均用像素表示。 */
+/* 镜头信息和扫描、通话共用图集。位置及图块大小均用像素表示。 */
 static void camera_icon(float x, float y, float w, float h, float u, float v, float du, float dv,
                      int r, int g, int b) {
     draw_quad(x/1920.f, y/1080.f, w/1920.f, h/1080.f, 0.f, r, g, b, 255,
@@ -558,7 +605,7 @@ static void fpv_meters(float x, int meters) {
     if (meters < 0) camera_icon(x, 92.f, 20, 24, 196, 104, 20, 24, 255, 255, 255);
 }
 
-/* 整组提交后才给通缉行分配剩余队列，避免只画一半数字或缺少操作键。 */
+/* FPV 信息整组提交，避免只画一半数字或缺少操作键。 */
 static unsigned draw_fpv(unsigned remaining) {
     unsigned d = g_vis.fpv_distance;
     int h = g_vis.fpv_height;
@@ -577,36 +624,11 @@ static unsigned draw_fpv(unsigned remaining) {
     return remaining - cost;
 }
 
-#include "hud_bodycam.h"
-
-static unsigned draw_camera_overlay(unsigned remaining) {
-    if (g_vis.bodycam_mode) return g_camera_sheet.ready ? draw_bodycam(remaining) : remaining;
+static unsigned draw_camera_overlay(unsigned remaining,uint32_t now) {
+    if (g_vis.bodycam_mode) return g_camera_sheet.ready ? draw_bodycam(remaining,now) : remaining;
     if (g_vis.fpv_mode) return draw_fpv(remaining);
+    if (g_vis.duty && g_camera_sheet.ready) return draw_duty(remaining);
     return remaining;
-}
-
-/* 雷达上方固定五行，右对齐人数。最多 15 颗星、5 个 x 和 15 个数字。
- * 01.002.001 的共享队列上限为 400（RVA 0x06B7F6AE）。空间不足时整行跳过。 */
-static void draw_wanted(unsigned remaining) {
-    for (unsigned i = 0; i < PEO_HUD_WANTED_ROWS; ++i) {
-        unsigned n = g_vis.wanted[i];
-        if (!n) continue;
-        unsigned cost = i + 3U + (n >= 10U) + (n >= 100U);
-        if (remaining < cost) continue;
-        remaining -= cost;
-        float y = (746.f - i * 32.f)/1080.f;
-        for (unsigned j = 0; j <= i; ++j) {
-            draw_quad((106.f + j * 25.f)/1920.f, y, 28.f/1920.f, 28.f/1080.f, 0.f,
-                      135, 209, 255, 255, 192.f/256.f, 200.f/256.f, 220.f/256.f, 228.f/256.f);
-        }
-        float x = 282.f;
-        do {
-            draw_count_glyph(n % 10U, x, y);
-            x -= 15.f;
-            n /= 10U;
-        } while (n);
-        draw_count_glyph(10U, x - 2.f, y);
-    }
 }
 
 static int sprite_queue_state(int32_t *out_idx, uint32_t *out_cnt) {
@@ -621,7 +643,14 @@ static int sprite_queue_state(int32_t *out_idx, uint32_t *out_cnt) {
 }
 
 void mod_hud_gfx_draw_frame(uint32_t now_ms) {
-    if (!mod_hud_gfx_is_active()) return;
+    hud_cache_poll(now_ms);
+    radio_card_tick(now_ms);
+    if (!mod_hud_gfx_is_active()) {
+        hud_warm_radio(now_ms);
+        hud_pressure_reset();
+        if (hud_frames.attempts) hud_frame_begin(now_ms,0);
+        return;
+    }
     int32_t write_idx = -1;
     uint32_t cnt = 0U;
     int have_q = sprite_queue_state(&write_idx, &cnt);
@@ -630,35 +659,155 @@ void mod_hud_gfx_draw_frame(uint32_t now_ms) {
         (!have_q || (write_idx == g_vis.last_write_idx && cnt >= g_vis.last_queue_cnt)))
         return;
 
-    if (!atlas_ensure_ready(now_ms)) return;
-    if (g_vis.bodycam_mode && !g_vis.call_state && !g_vis.scan_state && have_q) {
+    hud_frame_begin(now_ms,1);
+    int radio_requested=!!(card_pages || radio_hud.pages);
+    int radio_hidden=g_vis.bodycam_mode || g_vis.fpv_mode || g_vis.call_state ||
+                     g_vis.scan_state || dispatch_draw.open || dispatch_draw.menu.count ||
+                     dispatch_draw.companion;
+    int camera_expected=g_vis.bodycam_mode && !g_vis.scan_state && !g_vis.call_state;
+    int menu_expected=dispatch_draw.open && dispatch_draw.menu.count && !camera_expected &&
+                      !g_vis.fpv_mode && !g_vis.scan_state && !g_vis.call_state;
+    hud_frames.menu_frames+=menu_expected;
+    hud_frames.cam_frames+=camera_expected;
+    hud_frames.no_queue+=!have_q;
+    hud_frames.radio+=radio_requested;
+    hud_frames.hidden+=radio_requested && radio_hidden;
+    int already_visible=dispatch_draw.visible;
+    dispatch_draw.visible=0;
+    /* Only the reticle, call icon and FPV use the general-purpose atlas.
+     * A decode stall there must not take a ready police card down with it. */
+    if (!atlas_ensure_ready(now_ms) && (g_vis.scan_state || g_vis.call_state || g_vis.fpv_mode)) {
+        ++hud_frames.atlas;
+        return;
+    }
+    int panel=dispatch_draw.active && !g_vis.bodycam_mode && !g_vis.fpv_mode &&
+              !g_vis.call_state && !g_vis.scan_state && have_q;
+    int menu=panel && dispatch_draw.open && dispatch_ready(dispatch_draw.menu.sheets,now_ms);
+    int patrol=panel && dispatch_ready(dispatch_draw.patrol.sheets,now_ms);
+    int notice=panel && dispatch_ready(dispatch_draw.notice.sheets,now_ms);
+    int detail=panel && dispatch_ready(dispatch_draw.detail.sheets,now_ms);
+    int traffic=panel && dispatch_ready(dispatch_draw.traffic.sheets,now_ms);
+    int captions=have_q && !radio_hidden && radio_ready(now_ms);
+    if (!captions) hud_pressure.active=0;
+    if (have_q && radio_requested && !radio_hidden && !captions &&
+        (!dispatch_sheets[0].ready || !dispatch_sheets[DUTY_SHEETS-1].ready))
+        ++hud_frames.loading;
+    if ((g_vis.bodycam_mode || (g_vis.duty && !g_vis.fpv_mode)) && !g_vis.call_state && !g_vis.scan_state && have_q) {
+        unsigned badge = g_vis.bodycam_mode ? g_vis.badge : g_vis.duty_badge;
         /* Wait for the clock before loading a badge. Absence of a badge cannot block the clock. */
-        if (sheet_ready(&g_camera_sheet, PEO_RECORD_SHEET, g_peo_bodycam_overlay_dds, now_ms)
-            && g_vis.badge < 15U) {
-            unsigned page = g_vis.badge / 4U;
+        if (hud_sheet_ready(&g_camera_sheet, PEO_RECORD_SHEET, PEO_ASSET_CAMERA, now_ms)
+            && badge < 15U) {
+            unsigned page = badge / 4U;
             /* Only fetch the current unit's four-emblem page. Never switch
              * a texture out from under sprites already in the game's queue. */
-            sheet_ready(&g_badge_sheet[page], badge_names[page], g_peo_badges_dds[page], now_ms);
+            hud_sheet_ready(&g_badge_sheet[page], badge_names[page], PEO_ASSET_BADGE+page, now_ms);
         }
     }
 
+    /* Layout and asynchronous sheet requests can outlive the queue we
+     * sampled at entry. Budget from the current buffer before painting.
+     * Never repeat a partially submitted frame into another buffer. */
+    if (have_q) {
+        int32_t current;
+        uint32_t used;
+        if (!sprite_queue_state(&current,&used)) {
+            ++hud_frames.no_queue;
+            return;
+        }
+        if (current!=write_idx) ++hud_frames.pre_rotate;
+        if (now_ms==g_vis.last_draw_ms && current==g_vis.last_write_idx && used>=g_vis.last_queue_cnt) {
+            dispatch_draw.visible=already_visible;
+            return;
+        }
+        write_idx=current;
+        cnt=used;
+    }
     /* Pass 4 最顶层，确保在 AI爽窥 全屏 UIApp 之后绘制，帧末走持锁接口恢复默认层级 4。 */
     peo_gfx_set_draw_order(11);
-    if (!g_vis.scan_state && !g_vis.call_state && have_q) draw_wanted(draw_camera_overlay(400U - cnt));
+    unsigned camera_items=0,menu_items=0;
+    if (!g_vis.scan_state && !g_vis.call_state && have_q) {
+        unsigned left=400U-cnt;
+        if (menu) {
+            unsigned before=left;
+            dispatch_draw.visible=dispatch_paint_menu(&left,now_ms);
+            menu_items=before-left;
+            hud_frames.menu_fit+=dispatch_draw.visible && menu_items<dispatch_draw.menu.count;
+        }
+        if (menu && dispatch_draw.menu.count && !dispatch_draw.visible) ++hud_frames.menu_low;
+        if (detail && dispatch_draw.companion && dispatch_draw.visible &&
+            hud_extra_fits(HUD_DETAIL,now_ms,left,dispatch_draw.detail.count,1))
+            dispatch_paint(&dispatch_draw.detail,&left);
+        unsigned full_voice=captions ? radio_primary_cost() : 0;
+        unsigned full_card=captions ? radio_intel_cost() : 0;
+        unsigned requested=captions ? radio_requested_cost() : 0;
+        if (captions) radio_fit_budget(left);
+        unsigned voice=captions ? radio_primary_cost() : 0;
+        unsigned intel_cost=captions ? radio_intel_cost() : 0;
+        unsigned reserved=hud_radio_reserve(left,voice,intel_cost);
+        /* Keep duty traffic out of the Radio column, including fades. */
+        float offset=voice || intel_cost ? 460.f : 0.f;
+        left-=reserved;
+        if (notice && hud_extra_fits(HUD_NOTICE,now_ms,left,dispatch_draw.notice.count,1))
+            dispatch_paint(&dispatch_draw.notice,&left);
+        int show_patrol=patrol && hud_extra_fits(HUD_PATROL,now_ms,left,dispatch_draw.patrol.count,1);
+        if (show_patrol && dispatch_paint(&dispatch_draw.patrol,&left)) {
+            unsigned i=g_vis.duty_badge;
+            if (i<15 && g_badge_sheet[i/4].ready && hud_extra_fits(HUD_PATROL_BADGE,now_ms,left,1,1)) {
+                record_sprite(&g_badge_sheet[i/4],480,87,56,56,(i%2)*128,((i/2)%2)*128,
+                              128,128,255,255,255,250);
+                --left;
+            }
+        } else if (!menu_expected && !dispatch_draw.visible && !(patrol && dispatch_draw.patrol.count)) {
+            unsigned before=left;
+            left=draw_camera_overlay(left,now_ms);
+            if (camera_expected) camera_items=before-left;
+        }
+        if (detail && !dispatch_draw.companion &&
+            hud_extra_fits(HUD_DETAIL,now_ms,left,dispatch_draw.detail.count,1))
+            dispatch_paint(&dispatch_draw.detail,&left);
+        if (traffic && hud_extra_fits(HUD_TRAFFIC,now_ms,left,dispatch_draw.traffic.count,1))
+            dispatch_paint_at(&dispatch_draw.traffic,&left,offset);
+        left+=reserved;
+        if (captions) {
+            hud_frames.tight+=requested>left;
+            hud_frames.voice_low+=full_voice>left;
+            hud_frames.card_low+=full_card && full_voice+full_card>left;
+            hud_frames.reduced+=full_voice!=voice || full_card!=intel_cost;
+            radio_draw(hud_radio_budget(now_ms,left,voice+intel_cost,radio_requested_cost()));
+            hud_frames.radio_sent+=radio_sent_count!=0;
+            hud_frames.voice_missed+=full_voice && !(radio_sent_mask & (1U<<vr.lead));
+            hud_frames.card_missed+=full_card && !(radio_sent_mask & (1U<<VR_CARD));
+        }
+    }
     if (g_vis.scan_state != PEO_HUD_SCAN_NONE &&
         (!have_q || cnt <= (g_vis.scan_state == PEO_HUD_SCAN_ANALYZING ? 395U : 397U))) {
         draw_scan_reticle();
     }
-    if (g_vis.call_state != PEO_HUD_CALL_NONE) {
+    unsigned scan_cost=g_vis.scan_state==PEO_HUD_SCAN_ANALYZING ? 5U : g_vis.scan_state ? 3U : 0;
+    if (g_vis.call_state != PEO_HUD_CALL_NONE && (!have_q || cnt+scan_cost+7U<=400U)) {
         draw_call_badge();
     }
     peo_gfx_set_draw_order(4);
 
     uint32_t cnt_after = cnt;
-    if (have_q) sprite_queue_state(NULL, &cnt_after);
-    g_vis.last_draw_ms = now_ms;
-    g_vis.last_write_idx = write_idx;
-    g_vis.last_queue_cnt = cnt_after;
+    int32_t after_idx=-1;
+    int same=have_q && sprite_queue_state(&after_idx,&cnt_after) && after_idx==write_idx;
+    int committed=same && cnt_after>cnt;
+    hud_frames.queue_changed+=have_q && !same;
+    hud_frames.short_submit+=captions && same && radio_sent_count && cnt_after<cnt+radio_sent_count;
+    hud_frames.sent+=committed;
+    hud_frames.no_commit+=same && !committed && (dispatch_draw.visible || camera_items ||
+                                                 (captions && radio_sent_count));
+    hud_frames.cam_drawn+=camera_items && same && cnt_after>=cnt+camera_items;
+    if (!committed || cnt_after<cnt+menu_items) dispatch_draw.visible=0;
+    hud_frames.menu_drawn+=dispatch_draw.visible!=0;
+    /* A miss isn't a successful draw. A later callback in the same tick
+     * can still supply a fresh queue or a previously missing sheet. */
+    if (committed) {
+        g_vis.last_draw_ms = now_ms;
+        g_vis.last_write_idx = write_idx;
+        g_vis.last_queue_cnt = cnt_after;
+    }
 
     if (have_q && ((!g_vis.draw_logged && cnt_after > cnt) ||
                    (!g_vis.miss_logged && cnt_after == cnt))) {

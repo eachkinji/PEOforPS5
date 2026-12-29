@@ -759,6 +759,15 @@ static void test_visible_response(void) {
 }
 
 static void test_patrol_response(void) {
+    /* The player's buddy remains a witness even on a tick with no fleet task. */
+    report_case(2);
+    add(3, -26, 1);
+    frame.duty_buddy = add(4, -13, 1)->ref;
+    entities[3].occluded = entities[4].occluded = 2;
+    ai_routes = 0;
+    tick(50);
+    assert(ai_routes == 1 && routed_cop == 3 && !mod_police_ai_responding(4));
+
     PeoPedSnap *p = report_case(2);
     add(3, -26, 1);
     PeoPedSnap *near = add(4, -13, 1);
@@ -828,6 +837,7 @@ static void test_response_after_withdrawal(void) {
     PeoPedSnap *p = report_case(3);
     PeoPedSnap *cop = add(3, -22, 1);
     entities[3].occluded = 2;
+    frame.player_on_duty = 1;
     entities[2].on_screen = 1;
     ai_routes = 0;
     tick(0);

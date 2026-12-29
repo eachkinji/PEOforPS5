@@ -10,6 +10,10 @@ static uintptr_t mapped(uint32_t rva);
 #undef PS5_VA
 #define PS5_VA(rva) mapped(rva)
 #include "mod_hud_gfx.c"
+#include "duty_panel_hints.h"
+
+uint64_t peo_ctrl_page_va;
+void *peo_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
 
 static _Alignas(8) uint8_t manager[0x8000], entry[PEO_HUD_GALLERY_STRIDE];
 static void *mgr = manager, *companion = entry;
@@ -20,6 +24,7 @@ static int32_t txd_heads_arr_ready = 0;
 static int32_t *txd_heads_ptr = txd_heads;
 static uint8_t *txd_nodes_ptr = txd_nodes;
 static int32_t sprite_write_idx = 0;
+static unsigned rotate_on_sample, drop_output;
 static uint8_t sprite_queue[2 * 0x7D08];
 static int32_t gfx_rt = 0;
 static uint8_t gfx_align[2] = { 0x4C, 0x54 };
@@ -57,7 +62,9 @@ static uintptr_t mapped(uint32_t rva) {
         case PS5_RVA_TXD_HEADS: return (uintptr_t)&txd_heads_ptr;
         case PS5_RVA_TXD_NODES: return (uintptr_t)&txd_nodes_ptr;
         case PS5_RVA_TXD_CAPACITY: return (uintptr_t)&txd_capacity;
-        case PS5_RVA_SPRITE_WRITE_IDX: return (uintptr_t)&sprite_write_idx;
+        case PS5_RVA_SPRITE_WRITE_IDX:
+            if (rotate_on_sample && !--rotate_on_sample) sprite_write_idx^=1;
+            return (uintptr_t)&sprite_write_idx;
         case PS5_RVA_SPRITE_QUEUE: return (uintptr_t)sprite_queue;
         case PS5_RVA_GFX_RENDER_TARGET: return (uintptr_t)&gfx_rt;
         case PS5_RVA_GFX_ALIGN_XY: return (uintptr_t)gfx_align;
@@ -83,7 +90,8 @@ void peo_gfx_set_draw_order(int order) {
 }
 void peo_gfx_draw_sprite_uv(uint64_t dict, uint32_t hash, float x, float y, float w, float h,
                             float rot, int r, int g, int b, int a, float u, float v, float u2, float v2) {
-    assert(!locks && ((dict == 17 && hash == 23) || (dict == 18 && hash == 24) || (dict >= 19 && dict <= 22 && hash == dict+6)));
+    assert(!locks && ((dict == 17 && hash == 23) || (dict == 18 && hash == 24) || (dict >= 19 && dict <= 22+DUTY_SHEETS && hash == dict+6)));
+    if (drop_output) return;
     assert(draws < 400);
     sheets[draws] = dict;
     assert(rot == 0.f && x > 0.f && x < 1.f && y > 0.f && y < 1.f && w > 0.f && h > 0.f);
@@ -125,7 +133,7 @@ static void pending(uint32_t start) {
     *(uint8_t **)(manager + 0x3B90) = entry;
     *(uint32_t *)entry = 2;
     *(uint64_t *)(entry + 8) = g_atlas.dict_key;
-    *(const uint8_t **)(entry + 0x98) = g_peo_hud_atlas_dds;
+    *(const uint8_t **)(entry + 0x98) = hud_bytes(PEO_ASSET_HUD);
     *(uint32_t *)(entry + 0xA0U) = PEO_HUD_ATLAS_DDS_SIZE;
     entry[0x105U] = 1U;
 }
@@ -168,13 +176,20 @@ static void test_stable_geometry(void) {
     mod_hud_gfx_set_scan(PEO_HUD_SCAN_NONE, 0.f, 0);
     for (int i = 0; i < 100; ++i) {
         mod_hud_gfx_set_call((PeoHudCallState)(PEO_HUD_CALL_DIALING + i / 20), (i % 20) * 24U);
-        draws = 0;
+        *queue = draws = 0;
         mod_hud_gfx_draw_frame(1810U + i * 24U);
         assert(draws == 7);
         assert(sprites[6].u == 194.f/256.f && sprites[6].v == 246.f/256.f);
         if (!i) memcpy(reference, quads, sizeof(reference));
         else assert(!memcmp(reference, quads, sizeof(reference)));
     }
+    *queue=394; draws=0;
+    mod_hud_gfx_draw_frame(4300U);
+    assert(!draws && *queue==394); /* no partial call badge */
+    *queue=393;
+    mod_hud_gfx_draw_frame(4320U);
+    assert(draws==7 && *queue==400);
+    *queue=0;
     mod_hud_gfx_set_call(PEO_HUD_CALL_HANGUP, 520U);
     draws = 0;
     mod_hud_gfx_draw_frame(4500U);
@@ -188,83 +203,22 @@ static void expect_count_glyph(unsigned at, int u, int v) {
     assert(sprites[at].u2 == (u + 12)/256.f && sprites[at].v2 == (v + 16)/256.f);
 }
 
-static void test_wanted_rows(void) {
+/* Radio disabled means a case alone cannot wake an independent radar overlay. */
+static void test_radio_case_off(void) {
     pending(100U);
     mark_slot_ready();
-    mod_hud_gfx_set_wanted(0, 1);
-    mod_hud_gfx_set_wanted(6, 2);
-    assert(!mod_hud_gfx_is_active());
-
-    const unsigned counts[5] = {1,3,11,2,1};
-    for (unsigned i = 0; i < 5; ++i) mod_hud_gfx_set_wanted(i+1, counts[i]);
+    PeoRadioFrame frame = {.channels=4, .card_mode=PEO_CARD_OFF};
+    PeoRadioCase c = {.count=1, .groups=1, .people={{.incident=1234, .slot=2, .stars=5}}};
+    mod_hud_radio_intel(&frame, 101);
+    mod_hud_radio_case(&c, 101);
+    uint32_t *q = (uint32_t *)(sprite_queue + (size_t)sprite_write_idx * 0x7D08U + 0x7D00U);
     draws = 0;
-    mod_hud_gfx_draw_frame(120U);
-    mod_hud_gfx_draw_frame(120U);
-    assert(draws == 26 && polls == 2);
-    unsigned at = 0;
-    for (unsigned i = 0; i < 5; ++i) {
-        float y = (746.f - i * 32.f)/1080.f;
-        for (unsigned j = 0; j <= i; ++j, ++at) {
-            assert(quads[at].y == y && (!j || quads[at].x > quads[at-1].x));
-            assert(sprites[at].u == 192.f/256.f && sprites[at].v == 200.f/256.f);
-            assert(sprites[at].u2 == 220.f/256.f && sprites[at].v2 == 228.f/256.f);
-            assert(sprites[at].a == 255 && sprites[at].b == 255 && sprites[at].r < 150);
-        }
-        assert(quads[at].x == 282.f/1920.f && quads[at].y == y);
-        unsigned digit = counts[i] % 10;
-        expect_count_glyph(at++, 220 + (digit % 3) * 12, 200 + (digit / 3) * 16);
-        if (counts[i] == 11) expect_count_glyph(at++, 232, 200);
-        assert(quads[at].x < quads[at-1].x && quads[at].y == y);
-        expect_count_glyph(at++, 204, 228); /* x */
-    }
-    assert(at == draws);
-
-    mod_hud_gfx_set_scan(PEO_HUD_SCAN_DETECTED, 0, 0);
-    draws = 0;
-    mod_hud_gfx_draw_frame(121U);
-    assert(draws == 3);
-    mod_hud_gfx_set_scan(PEO_HUD_SCAN_NONE, 0, 0);
-    mod_hud_gfx_set_call(PEO_HUD_CALL_GANG, 0);
-    draws = 0;
-    mod_hud_gfx_draw_frame(122U);
-    assert(draws == 7);
-    for (unsigned i = 1; i < 5; ++i) mod_hud_gfx_set_wanted(i, 0);
-    mod_hud_gfx_set_wanted(5, 109);
-    mod_hud_gfx_set_call(PEO_HUD_CALL_NONE, 0);
-    draws = 0;
-    mod_hud_gfx_draw_frame(123U);
-    assert(draws == 9 && polls == 2);
-    assert(quads[0].y == 618.f/1080.f && quads[8].x > quads[4].x + quads[4].w);
-    expect_count_glyph(5, 192, 228); /* 9 */
-    expect_count_glyph(6, 220, 200); /* 0 */
-    expect_count_glyph(7, 232, 200); /* 1 */
-    expect_count_glyph(8, 204, 228);
-    for (int i = 6; i < 9; ++i) assert(quads[i].x < quads[i-1].x);
-
-    uint32_t *queue = (uint32_t *)(sprite_queue + (size_t)sprite_write_idx * 0x7D08U + 0x7D00U);
-    *queue = 392;
-    draws = 0;
-    mod_hud_gfx_draw_frame(124U);
-    assert(!draws && *queue == 392); /* Do not show a partial row. */
-    *queue = 391;
-    mod_hud_gfx_draw_frame(125U);
-    assert(draws == 9 && *queue == 400);
-    *queue = 0;
-    for (unsigned i = 1; i <= 5; ++i) mod_hud_gfx_set_wanted(i, 1000);
-    draws = 0;
-    mod_hud_gfx_draw_frame(126U);
-    assert(draws == 35);
-    expect_count_glyph(1, 220, 200); /* 160 */
-    expect_count_glyph(2, 220, 232);
-    expect_count_glyph(3, 232, 200);
-    mod_hud_gfx_invalidate();
-    draws = 0;
-    mod_hud_gfx_draw_frame(127U);
-    assert(!mod_hud_gfx_is_active() && !draws && polls == 2);
-    mod_hud_gfx_set_wanted(1, 1);
+    mod_hud_gfx_draw_frame(120);
+    mod_hud_gfx_draw_frame(650);
+    assert(!mod_hud_gfx_is_active() && !draws && !*q);
     mod_hud_gfx_shutdown();
-    assert(!mod_hud_gfx_is_active() && !g_atlas.submitted && !locks);
-    puts("PASS five fixed wanted rows, xN glyphs, queue budget, scan/call priority and cleanup");
+    assert(!g_atlas.submitted && !locks);
+    puts("PASS no standalone radar counters with the Radio case card off");
 }
 
 static void test_fpv(void) {
@@ -310,10 +264,9 @@ static void test_fpv(void) {
     expect_count_glyph(7, 232, 200);  /* 100 */
     expect_count_glyph(12, 232, 200); /* -100 */
     assert(sprites[13].u == 196.f/256);
-    for (unsigned i = 1; i <= 5; ++i) mod_hud_gfx_set_wanted(i, 160);
     *q = draws = 0;
     mod_hud_gfx_draw_frame(108);
-    assert(draws == 50 && *q == 50);
+    assert(draws == 15 && *q == 15); /* Only the FPV readout. */
     mod_hud_gfx_set_scan(PEO_HUD_SCAN_DETECTED, 0, 0);
     draws = 0;
     mod_hud_gfx_draw_frame(109);
@@ -345,6 +298,230 @@ static void ready_bodycam(void) {
         g_badge_sheet[j].tex_hash = 25+j;
     }
     draws = 0;
+}
+
+static void check_dispatch_hint(const char *line) {
+    int steps=0, count=0;
+    assert(line && *line);
+    while (*line) {
+        unsigned glyph=dispatch_glyph(&line);
+        assert(glyph!='?'-32);
+        steps+=glyph ? duty_steps[glyph-1] : 5;
+        ++count;
+    }
+    /* The same guidance must fit both the patrol card and the menu. */
+    assert(count<=64 && steps*22<=435*19);
+}
+
+#include "hud_menu_pressure.h"
+
+static void test_dispatch_draw(void) {
+    ready_bodycam();
+    for (unsigned j=0; j<DUTY_SHEETS; ++j) {
+        dispatch_sheets[j]=g_camera_sheet;
+        dispatch_sheets[j].dict_key=23+j;
+        dispatch_sheets[j].tex_hash=29+j;
+    }
+    const char *letters="执勤增援指控拖车×○△□↑→↓←";
+    while (*letters) assert(dispatch_glyph(&letters)!='?'-32);
+    for (int en=0; en<2; ++en) for (int id=1; id<CO_COUNT; ++id) {
+        check_dispatch_hint(duty_scene_hint(id,2,en));
+        check_dispatch_hint(duty_scene_hint(id,4,en));
+        check_dispatch_hint(duty_subject_hint(id,DE_TAKING|DE_EXCHANGE,en));
+    }
+    DutyDisplay view={.open=1,.title="独立执勤菜单",.index=3,.count=7,.total=9,
+        .help="左右翻页",.subtitle="巡警 / 处置中",.active=1,.identity="VCPD   PATROL   R3",
+        .code="18 s",.offer=14,.progress=90,.title_hud="肇事逃逸",.task="目击中 / 3 星",
+        .status="支援警力正在接近",.hint="长按 → 后 × 接警   ↓ × 拒绝",.clock="20:30",.range="NW  160 m"};
+    for(int i=0;i<7;++i) {
+        strcpy(view.row[i].name,"现场处置");
+        strcpy(view.row[i].value,"Ready");
+    }
+    mod_hud_gfx_panel(&view);
+    assert(!mod_hud_gfx_panel_visible() && mod_hud_gfx_is_active());
+    mod_hud_gfx_draw_frame(101);
+    unsigned cost=dispatch_draw.menu.count+dispatch_draw.patrol.count+1;
+    assert(draws==cost && draws<320 && mod_hud_gfx_panel_visible());
+    assert(sheets[0]==23 && last_draw_order==4);
+    mod_hud_gfx_draw_frame(101);
+    assert(draws==cost);
+    uint32_t *q=(uint32_t *)(sprite_queue+(size_t)sprite_write_idx*0x7D08U+0x7D00U);
+    /* Queue rotation back to the already painted buffer is a duplicate.
+     * It must not clear the visible selection for this frame's input. */
+    sprite_write_idx=1;
+    rotate_on_sample=2;
+    mod_hud_gfx_draw_frame(101);
+    assert(!sprite_write_idx && mod_hud_gfx_panel_visible() && draws==cost);
+    *q=399;
+    mod_hud_gfx_draw_frame(102);
+    assert(!mod_hud_gfx_panel_visible() && draws==cost);
+    draws=0; *q=0;
+    mod_hud_gfx_set_scan(PEO_HUD_SCAN_DETECTED,0.f,0);
+    mod_hud_gfx_draw_frame(103);
+    assert(!mod_hud_gfx_panel_visible() && draws==3);
+    mod_hud_gfx_set_scan(PEO_HUD_SCAN_NONE,0.f,0);
+    view.active=0; view.offer=0;
+    mod_hud_gfx_panel(&view);
+    mod_hud_gfx_draw_frame(104);
+    assert(mod_hud_gfx_panel_visible() && draws==dispatch_draw.menu.count+3);
+    unsigned full=dispatch_draw.menu.count, focus=dispatch_draw.focus.count;
+    assert(focus && focus<full);
+    for (unsigned i=0;i<120;++i) {
+        draws=0;
+        *q=400-full+!(i&1);
+        mod_hud_gfx_panel(&view);
+        mod_hud_gfx_draw_frame(120+i*16);
+        assert(mod_hud_gfx_panel_visible() && draws==focus && *q<=400);
+    }
+    assert(hud_frames.menu_fit==120);
+    *q=draws=0;
+    drop_output=1;
+    mod_hud_gfx_draw_frame(2700);
+    assert(!mod_hud_gfx_panel_visible() && !draws);
+    drop_output=0;
+    mod_hud_gfx_draw_frame(2700);
+    assert(mod_hud_gfx_panel_visible() && draws==full);
+    mod_hud_gfx_invalidate();
+    assert(!mod_hud_gfx_is_active() && !mod_hud_gfx_panel_visible());
+    for(unsigned j=0;j<DUTY_SHEETS;++j) assert(!dispatch_sheets[j].submitted);
+    puts("PASS bilingual duty menu, off-shift rendering, offer card, input visibility and queue pressure");
+}
+
+static void test_dense_sheet(void) {
+    pending(90U);
+    mark_slot_ready();
+    HudAtlasSlot sheet=g_atlas;
+    const uint8_t *image=hud_bytes(PEO_ASSET_DUTY);
+    sheet.dds_side=512;
+    assert(hud_image_bytes(&sheet)==PEO_ASSET_FONT_DDS_BYTES);
+    *(const uint8_t **)(entry + 0x98)=image;
+    *(uint32_t *)(entry + 0xA0U)=PEO_ASSET_FONT_DDS_BYTES;
+    assert(!sheet_ready(&sheet,"font",image,100U));
+    *(uint32_t *)(entry + 0xE4U)=512U;
+    assert(!sheet_ready(&sheet,"font",image,200U));
+    *(uint32_t *)(entry + 0xE8U)=512U;
+    assert(sheet_ready(&sheet,"font",image,300U));
+    atlas_retire(&sheet,image);
+    assert(entry[0x104U]==1U && !sheet.submitted);
+    puts("PASS dense glyph sheet accepts exact resolution and retains upload size");
+}
+
+static void test_idle_warm(void) {
+    static PeoControlPage page;
+    peo_ctrl_page_va=(uintptr_t)&page;
+    mod_hud_gfx_init();
+    mod_hud_gfx_draw_frame(100);
+    assert(!page.tel.hud_ticket);
+    mod_hud_radio_intel(&(PeoRadioFrame){.channels=4},101);
+    mod_hud_gfx_draw_frame(101);
+    assert(page.tel.hud_ticket && peo_asset_page(page.tel.hud_ticket)==PEO_ASSET_HUD);
+    hud_cache_reset();
+    g_atlas.ready=1;
+    const unsigned order[]={0,4,1,2,3};
+    assert(DUTY_SHEETS==sizeof(order)/sizeof(order[0]));
+    for (unsigned k=0;k<DUTY_SHEETS;++k) {
+        mod_hud_gfx_draw_frame(102+2*k);
+        uint32_t t=page.tel.hud_ticket;
+        assert(t && peo_asset_page(t)==PEO_ASSET_DUTY+order[k]);
+        mod_hud_gfx_draw_frame(103+2*k);
+        assert(t==page.tel.hud_ticket);
+        hud_cache_reset();
+        dispatch_sheets[order[k]].ready=1;
+    }
+    mod_hud_gfx_draw_frame(135);
+    assert(!page.tel.hud_ticket && !hud_frames.attempts);
+    dispatch_sheets[0].ready=0;
+    mod_hud_radio_intel(NULL,136);
+    mod_hud_gfx_draw_frame(136);
+    assert(!page.tel.hud_ticket);
+    peo_ctrl_page_va=0;
+    puts("PASS idle Radio prefetch, core sheets first, no extra requests or inactive submissions");
+}
+
+static void test_radio_priority(void) {
+    ready_bodycam();
+    for (unsigned i=0;i<DUTY_SHEETS;++i) dispatch_sheets[i]=g_camera_sheet;
+    for (unsigned i=0;i<RADIO_SHEETS;++i) radio_sheets[i]=g_camera_sheet;
+    DutyDisplay d={.active=1,.agency="VCPD",.identity="Patrol",.radio_count=1,
+                   .radio={"On patrol"},.radio_life=80};
+    mod_hud_gfx_panel(&d);
+    PeoRadioFrame f={.channels=4,.police_count=1,.size=1,.language=2,
+                     .police={"OFFICER  Back in service."}};
+    mod_hud_radio_update(&f);
+    uint32_t *q=(uint32_t *)(sprite_queue+(size_t)sprite_write_idx*0x7D08U+0x7D00U);
+    mod_hud_gfx_draw_frame(110);
+    *q=draws=0;
+    mod_hud_gfx_draw_frame(610);
+    unsigned first=radio_primary_cost();
+    assert(first && draws>first && draws==*q);
+    unsigned traffic=0;
+    for (unsigned i=0;i<draws;++i) {
+        /* A police voice alone cannot draw the old radar star sprite. */
+        assert(sheets[i]!=17 || sprites[i].u!=192.f/256.f || sprites[i].v!=200.f/256.f);
+        if (quads[i].w*1920.f==480.f) {
+            ++traffic;
+            assert(quads[i].x*1920.f>=790.f); /* dispatch center */
+        }
+    }
+    assert(traffic);
+    *q=400-first; draws=0;
+    mod_hud_gfx_draw_frame(644);
+    assert(draws==first && *q==400 && !hud_frames.voice_low);
+    for (unsigned i=0;i<draws;++i) assert(quads[i].x*1920.f<=532.f);
+    unsigned sent=hud_frames.sent;
+    mod_hud_gfx_draw_frame(644);
+    assert(draws==first && hud_frames.sent==sent);
+    *q=401-first; draws=0;
+    mod_hud_gfx_draw_frame(677);
+    assert(*q<=400 && hud_frames.voice_low==1 && hud_frames.tight==1);
+    mod_hud_gfx_set_scan(PEO_HUD_SCAN_SELECTED,0,0);
+    *q=draws=0;
+    mod_hud_gfx_draw_frame(710);
+    assert(draws==3 && hud_frames.hidden==1 && hud_frames.voice_low==1);
+    mod_hud_gfx_invalidate();
+    assert(!hud_frames.attempts);
+    puts("PASS first police line survives duty pressure, no radar counters, hidden-frame accounting");
+}
+
+static void test_radio_continuity(void) {
+    ready_bodycam();
+    for (unsigned i=0;i<DUTY_SHEETS;++i) dispatch_sheets[i]=g_camera_sheet;
+    for (unsigned i=0;i<RADIO_SHEETS;++i) radio_sheets[i]=g_camera_sheet;
+    PeoRadioFrame f={.channels=4,.police_count=1,.size=1,.language=0,
+        .police={"警员  发现目标，正在追捕。"},
+        .intel={{.track=21,.cue=1,.role=7,.sight=PEO_SEEN}}};
+    PeoRadioCase c={.key=43,.count=1,.assigned=1,.groups=1,
+        .people={{.incident=43,.slot=5,.visible=1,.stars=3,.crime=0x6a1ade3d}}};
+    mod_hud_radio_intel(&f,100);
+    mod_hud_radio_case(&c,100);
+    mod_hud_radio_update(&f);
+    /* A missing reticle texture is independent of both radio sheets. */
+    g_atlas=(HudAtlasSlot){.last_try_ms=99};
+    mod_hud_gfx_draw_frame(101);
+    uint32_t *q=(uint32_t *)(sprite_queue+(size_t)sprite_write_idx*0x7D08U+0x7D00U);
+    *q=draws=0;
+    mod_hud_gfx_draw_frame(701);
+    assert(!g_atlas.ready && radio_sent_count==draws && draws);
+    unsigned required=radio_primary_cost()+radio_intel_cost();
+    assert(required && required<=300);
+    DutyDisplay d={.active=1,.notice="Unit en route",.agency="VCPD",.identity="Patrol"};
+    mod_hud_gfx_panel(&d);
+    assert(dispatch_draw.notice.count>0);
+    for (unsigned i=0;i<120;++i) {
+        uint32_t t=720+16*i;
+        if (!(i%15)) mod_hud_radio_case(&c,t);
+        /* An unrelated notice must not push the primary pair out. */
+        unsigned space=required+dispatch_draw.notice.count-(i%2);
+        *q=400-space;
+        draws=0;
+        mod_hud_gfx_draw_frame(t);
+        assert(*q<=400 && radio_sent_count && radio_sent_count<=space);
+        assert((radio_sent_mask&(1U<<VR_CARD)) && (radio_sent_mask&1U));
+        assert(!hud_frames.card_missed && !hud_frames.voice_missed && !hud_frames.short_submit);
+    }
+    assert(hud_frames.radio_sent>=121 && !hud_frames.atlas);
+    mod_hud_gfx_invalidate();
+    puts("PASS 120 alternating frame budgets, notice priority, independent atlas and complete primary pair");
 }
 
 static void assert_record_badge(void) {
@@ -406,8 +583,12 @@ static void test_vehicle_feeds(void) {
     }
     assert(dots == 2 && draws == *q);
     *q = draws = 0;
-    assert(draw_bodycam(used-1U) == used-1U && !draws && !*q);
-    assert(!draw_bodycam(used) && draws == used && draws == *q);
+    unsigned spare=draw_bodycam(used-1U,104);
+    assert(draws>0 && draws<used && draws==*q && spare+draws==used-1);
+    *q = draws = 0;
+    assert(draw_bodycam(used,105)>0 && draws<used && draws==*q);
+    *q = draws = 0;
+    assert(!draw_bodycam(used,265) && draws == used && draws == *q);
     info.zoom_x10 = UINT32_MAX;
     mod_hud_gfx_set_bodycam(PEO_HUD_BODYCAM_ACTIVE, 7, 1, 1, 0, 0, info);
     record_labels(&lines);
@@ -428,6 +609,61 @@ static void test_vehicle_feeds(void) {
     mod_hud_gfx_shutdown();
     assert(g_vis.badge == 16 && !g_vis.bodycam.model && !g_vis.bodycam.feed && !g_vis.bodycam.speaking);
     puts("PASS body/dash/air transitions, enlarged badges, missing unit, speed, zoom, FX and queue budget");
+}
+
+static void test_camera_continuity(void) {
+    ready_bodycam();
+    uint32_t *q=(uint32_t *)(sprite_queue+0x7D00U);
+    PeoBodycamInfo info={.clock={2019,8,4,23,58,45},.status=OFFICER_ESCORT,
+                          .speaking=1,.effects=1,.model=0x905A787467808668ULL};
+    mod_hud_gfx_set_bodycam(PEO_HUD_BODYCAM_ACTIVE,42,2,7,0,0,info);
+    uint32_t start=UINT32_MAX-210;
+    mod_hud_gfx_draw_frame(start);
+    unsigned full=draws, simple=0;
+    assert(full>90 && *q==full);
+    for (unsigned i=1; i<=120; ++i) {
+        /* Crossing the price of a complete outlined overlay by a single
+         * slot cannot alternate the entire filter, aperture and clock. */
+        *q=400U-full+(i&1);
+        draws=0;
+        mod_hud_gfx_draw_frame(start+i*16);
+        if (i==1) simple=draws;
+        assert(draws==simple && draws<full && draws>40 && *q<=400);
+        assert(quads[0].w==1.f && quads[0].h==1.f);
+        assert_record_badge();
+    }
+    assert(hud_frames.cam_frames==121 && hud_frames.cam_drawn==121 && hud_frames.cam_fit==120);
+    for (unsigned i=0; i<=400; ++i) {
+        *q=400-i;
+        draws=0;
+        info.speaking=i&1;
+        mod_hud_gfx_set_bodycam(PEO_HUD_BODYCAM_ACTIVE,42,2,7,0,0,info);
+        mod_hud_gfx_draw_frame(start+2000+i*16);
+        assert(*q<=400 && draws<=i && *q==400-i+draws);
+        if (i) assert(draws && quads[0].w==1.f && quads[0].h==1.f);
+        if (i>=10) assert(draws>=10);
+    }
+    /* Layout can finish on a different queue. Budget against the new
+     * queue and don't accept a no-output call as the final submission. */
+    *q=draws=0;
+    uint32_t *other=(uint32_t *)(sprite_queue+0x7D08U+0x7D00U);
+    *other=390;
+    rotate_on_sample=2;
+    mod_hud_gfx_draw_frame(10000);
+    assert(!*q && *other==400 && draws==10 && hud_frames.pre_rotate==1);
+    sprite_write_idx=0;
+    drop_output=1;
+    draws=0;
+    mod_hud_gfx_draw_frame(10016);
+    assert(!draws && !*q && hud_frames.no_commit==1);
+    drop_output=0;
+    mod_hud_gfx_draw_frame(10016);
+    assert(draws && *q==draws);
+    unsigned sent=draws;
+    mod_hud_gfx_draw_frame(10016);
+    assert(draws==sent && *q==sent);
+    mod_hud_gfx_shutdown();
+    puts("PASS bodycam full-screen continuity, 401 budgets, queue switch, empty retry and wrap");
 }
 
 static void test_bodycam(void) {
@@ -479,9 +715,15 @@ static void test_bodycam(void) {
     *q = 401U-used;
     draws = 0;
     mod_hud_gfx_draw_frame(106);
-    assert(!draws && *q == 401U-used);
+    unsigned fallback=draws;
+    assert(fallback && fallback<used && *q == 401U-used+fallback);
+    draws=0;
     *q = 400U-used;
     mod_hud_gfx_draw_frame(107);
+    assert(draws==fallback && *q==400U-used+fallback);
+    draws=0;
+    *q = 400U-used;
+    mod_hud_gfx_draw_frame(267);
     assert(draws == used && *q == 400U);
     info.clock = (PeoWorldClock){0};
     info.model = 0xFFFFFFFF67808668ULL; /* low half matches VCPD */
@@ -494,21 +736,20 @@ static void test_bodycam(void) {
             assert(g_vis.badge == 16);
             record_labels(&lines);
             assert(!strcmp(lines.time, "----- --:--:--") && !strcmp(lines.unit, "FOOT 1/2"));
-            unsigned left = draw_bodycam(400);
+            unsigned left = draw_bodycam(400,268);
             assert(left == 400 - draws && *q == draws && draws > 55);
             for (unsigned i = 0; i < draws; ++i) assert(sheets[i] == 18);
             if (status == OFFICER_FALLEN) assert(!g_vis.bodycam.speaking && !strstr(lines.status, "MIC"));
             if (status == OFFICER_STATUS_COUNT) assert(g_vis.bodycam.status == OFFICER_UNKNOWN);
         }
     }
-    for (unsigned i = 1; i <= 5; ++i) mod_hud_gfx_set_wanted(i, 160);
     used = draws;
     *q = draws = 0;
-    mod_hud_gfx_draw_frame(108);
-    assert(draws == used + 35 && *q == draws);
+    mod_hud_gfx_draw_frame(269);
+    assert(draws == used && *q == draws); /* No independent wanted rows in bodycam. */
     mod_hud_gfx_set_call(PEO_HUD_CALL_DIALING, 0);
     draws = 0;
-    mod_hud_gfx_draw_frame(109);
+    mod_hud_gfx_draw_frame(270);
     assert(draws == 7);
     mod_hud_gfx_invalidate();
     for (unsigned i=0; i<BADGE_PAGES; ++i) assert(!g_badge_sheet[i].submitted);
@@ -517,6 +758,8 @@ static void test_bodycam(void) {
     assert(!g_atlas.submitted && !locks);
     puts("PASS bodycam world clock, two-pass labels, model badges, lens toggle, unknown and queue budget");
 }
+
+#include "duty_layout.h"
 
 int main(void) {
     const uint32_t start = UINT32_MAX - 20U;
@@ -543,7 +786,7 @@ int main(void) {
     for (int badge = 0; badge <= 1; ++badge) {
         pending(200U);
         HudAtlasSlot *sheet = badge ? &g_badge_sheet[3] : &g_camera_sheet;
-        const uint8_t *dds = badge ? g_peo_badges_dds[3] : g_peo_bodycam_overlay_dds;
+        const uint8_t *dds = hud_bytes(badge ? PEO_ASSET_BADGE+3 : PEO_ASSET_CAMERA);
         const char *name = badge ? badge_names[3] : PEO_RECORD_SHEET;
         *sheet = g_atlas;
         *(const uint8_t **)(entry + 0x98) = dds;
@@ -610,9 +853,46 @@ int main(void) {
     }
     puts("PASS HUD decode throttling, delayed readiness, reload validation, recycled slots and retry cooldown");
     test_stable_geometry();
-    test_wanted_rows();
+    test_radio_case_off();
     test_fpv();
     test_bodycam();
+    test_camera_continuity();
     test_vehicle_feeds();
+    test_dispatch_draw();
+    test_menu_pressure();
+    test_dense_sheet();
+    test_idle_warm();
+    test_radio_priority();
+    test_radio_continuity();
+    test_duty_layout();
+    PeoPhoneState desk = {0};
+    desk.value[PH_DUTY_ACTIVE] = 1;
+    desk.value[PH_DUTY_POST] = 6;
+    desk.value[PH_DUTY_ROLE] = DUTY_ROLE_PATROL;
+    desk.value[PH_DUTY_RANK] = 3;
+    mod_hud_gfx_set_duty(&desk);
+    assert(g_vis.duty && !strcmp(g_vis.id_line, "VCPD  PATROL  R3"));
+    desk.value[PH_DUTY_AGENCY] = 1;
+    mod_hud_gfx_set_duty(&desk);
+    assert(g_vis.duty_badge == 11 && !strcmp(g_vis.id_line, "LCSO  PATROL  R3"));
+    desk.value[PH_DUTY_AGENCY] = 2;
+    mod_hud_gfx_set_duty(&desk);
+    assert(g_vis.duty_badge == 12 && !strcmp(g_vis.id_line, "KCSO  PATROL  R3"));
+    desk.value[PH_DUTY_AGENCY] = 0;
+    desk.value[PH_DUTY_POST] = 7;
+    desk.value[PH_DUTY_IDENTITY] = 3;
+    desk.value[PH_DUTY_BADGE] = 13;
+    mod_hud_gfx_set_duty(&desk);
+    assert(g_vis.duty_badge == 13 && !strcmp(g_vis.id_line, "MCSO  PATROL  R3"));
+    desk.value[PH_DUTY_BADGE] = 16;
+    desk.value[PH_DUTY_COUNT] = 1;
+    desk.value[PH_DUTY_SELECTED] = desk.value[PH_DUTY_AT(0,DUTY_TOKEN)] = 22;
+    desk.value[PH_DUTY_AT(0,DUTY_STATE)] = DUTY_SEARCH;
+    desk.value[PH_DUTY_AT(0,DUTY_METERS)] = 170;
+    mod_hud_gfx_set_duty(&desk);
+    assert(!g_vis.duty_badge && !strcmp(g_vis.route_line, "LAST  N 170 M") && draw_duty(1) == 1);
+    mod_hud_gfx_set_duty(NULL);
+    assert(!g_vis.duty);
+    puts("PASS selected agency badge, native officer override, rank, last sight and frame budget");
     return 0;
 }

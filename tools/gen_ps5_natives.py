@@ -158,7 +158,17 @@ ALIASES = {
 PLUGINS = ('ArrestNPC', 'callVCPD', 'NpcCrimeReport', 'PoliceAiFix', 'PursuitDispatch')
 # 原包中出现但当前项目未使用且本版参考表无法解析。源码引用仍由 parse_header 强制检查。
 UNUSED_PLUGIN_NAMES = {'AUDIO::CANCEL_ALL_POLICE_REPORTS'}
-EXPECTED_COUNT = 260  # PPSA38500 01.002.001，表增减时与依赖清单一并审查
+# The older SDK lists some of these read-only audio commands by ID only.
+RADIO_COMMANDS = {
+    'AUDIO::_GET_ENTITY_RADIO_STATION': 0x383462BD52AD0E50,
+    'AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT': 0x2698153DBC2B0B9A,
+    'AUDIO::_FIND_ENTITY_RADIO_ARTIST_TEXT': 0x4561E0BA4D1CE9CA,
+    'AUDIO::_GET_CURRENT_TRACK_TIME': 0x9F04FC8DDB7DC4CA,
+    'AUDIO::IS_RADIO_RETUNING': 0xB5DEB19A5EAE58C6,
+    'AUDIO::_IS_ENTITY_RADIO_ON': 0x2D6C7D8A73506B74,
+    'AUDIO::_GET_CURRENT_TRACK_DURATION': 0xBD161DCEA2827A85,
+}
+EXPECTED_COUNT = 267  # PPSA38500 01.002.001，表增减时与依赖清单一并审查
 
 
 def source_natives():
@@ -197,7 +207,9 @@ def generate():
     hash2name = {int(x['hash'], 16): x['name'] for x in ndata}
     name2hash = {x['name']: int(x['hash'], 16) for x in ndata}
 
-    needed = set(EXTRA_NATIVES) | ALIASES.keys()
+    name2hash.update(RADIO_COMMANDS)
+    hash2name.update({key: name for name, key in RADIO_COMMANDS.items()})
+    needed = set(EXTRA_NATIVES) | ALIASES.keys() | RADIO_COMMANDS.keys()
     for plugin in PLUGINS:
         fp = Path(PLUGIN_DIR, plugin + '.asi')
         pe = pefile.PE(data=fp.read_bytes())

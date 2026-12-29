@@ -3,13 +3,15 @@
  * 负责绘制：
  * 1. AI爽窥 固定人物扫描准星（瞄准态 / 按住 R1 分析进度 / 分析完成锁定态）
  * 2. 滴滴打人通话时右下角固定接电话/通话中标识（药丸底板 + 听筒 + 声波，颜色标记状态）
- * 3. 雷达上方按星级分行显示通缉中的 NPC 人数
+ * 3. Radio 警情卡、语音字幕和媒体信息
  * 4. FPV 飞行取景准星及相对距离和高度
  * 5. 警员、警车和直升机共用的记录仪时钟、设备编号、单位警徽、频道状态和光学效果
  */
 #pragma once
 #include <stdint.h>
 #include "officer_status.h"
+#include "peo_phone.h"
+#include "peo_radio.h"
 #include "world_clock.h"
 
 typedef enum PeoHudScanState {
@@ -64,9 +66,12 @@ typedef struct PeoBodycamInfo {
 /* source_id 为当前警员或载具的本机槽号。index 为同类频道中从 1 开始的序号。 */
 void mod_hud_gfx_set_bodycam(unsigned mode, unsigned source_id, unsigned index, unsigned count,
                              unsigned elapsed_s, int in_vehicle, PeoBodycamInfo info);
-#define PEO_HUD_WANTED_ROWS 5U
-/* 一星最靠近雷达，五星在最上方。零人时留空，不移动其他行。 */
-void mod_hud_gfx_set_wanted(unsigned stars, unsigned count);
+void mod_hud_gfx_set_duty(const PeoPhoneState *phone);
+/* Copies the displayed glyphs on update. NULL clears both caption areas. */
+void mod_hud_radio_update(const PeoRadioFrame *frame);
+void mod_hud_radio_intel(const PeoRadioFrame *frame, uint32_t now);
+void mod_hud_radio_pause(void);
+void mod_hud_radio_case(const PeoRadioCase *snapshot, uint32_t now);
 int  mod_hud_gfx_is_active(void);
 
 /* 每游戏帧在镜头更新后调用（内部按时间戳去重，非活跃时零绘制开销） */

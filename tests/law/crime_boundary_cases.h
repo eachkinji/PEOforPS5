@@ -2,6 +2,7 @@
 static void test_crime_boundaries(void) {
     PeoPedSnap *suspect = report_case(2);
     assert(!page.cfg.crime_blip_live);
+    frame.player_on_duty = 1;
     page.cfg.crime_tick_ms = 500;
     suspect->pos.y = 7;
     tick(0);
@@ -29,6 +30,7 @@ static void test_crime_boundaries(void) {
     puts("PASS default sight-only core, per-frame player sight and immediate loss of coordinates");
 
     reset();
+    frame.player_on_duty = 1;
     PeoPedSnap *a = entities[2].p, *b = add(3, 14, 0);
     tick(0);
     delay_dispatch = 1;
@@ -60,27 +62,39 @@ static void test_crime_boundaries(void) {
     puts("PASS two simultaneous unbound reports with separate sightings bind their original rings");
 
     suspect = report_case(2);
-    page.cfg.crime_blip_live = 1; /* explicit compatibility mode only */
+    page.cfg.crime_blip_live = 1; /* legacy INI must not reveal hidden coordinates */
+    page.cfg.law_last_seen_search = 0;
+    entities[2].on_screen=entities[2].spotted=1;
     refused_circles = 1;
     tick(0);
     assert(!created);
     suspect->pos.y = 22;
     tick(500);
-    assert(created == 1 && blip_pos.y == 22 && !g_blips[0].spotted);
+    assert(created == 1 && blip_pos.y == 2 && !g_blips[0].spotted);
     suspect->pos.y = 47;
     tick(499);
-    assert(created == 1 && blip_pos.y == 22);
+    assert(created == 1 && blip_pos.y == 2);
     tick(1);
-    assert(created == 1 && blip_pos.y == 47 && color == PEO_BLIP_MOD_BLUE);
+    assert(created == 1 && blip_pos.y == 2 && color == PEO_BLIP_MOD_BLUE);
     assert(peo_law_search_center(suspect).y == 2 && !position_updates);
     circle_live[1] = 0;
     suspect->pos.y = 55;
     tick(500);
-    assert(created == 2 && circle_live[2] && blip_pos.y == 55 && !position_updates);
+    assert(created == 2 && circle_live[2] && blip_pos.y == 2 && !position_updates);
+    add(3,40,1);
+    tick(500);
+    assert(blip_pos.y==55 && updated_pos.y==55 && g_blips[0].spotted);
+    entities[3].occluded=2;
+    suspect->pos.y=60;
+    tick(600);
+    assert(blip_pos.y==55 && updated_pos.y==55 && !g_blips[0].seen);
+    suspect->pos.y=180;
+    tick(2200);
+    assert(blip_pos.y==55 && !g_blips[0].spotted && updated_pos.y==55);
     page.cfg.crime_wanted_blip_enabled = 0;
     tick(500);
     assert(!circle_live[2]);
-    puts("PASS live blue core, lost handle, native fallback and independent police search center");
+    puts("PASS lost handle, stale native flag, off-duty camera, legacy settings and police LOS");
 
     reset();
     page.cfg.crime_tick_ms = 500;

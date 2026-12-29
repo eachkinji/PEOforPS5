@@ -49,9 +49,7 @@ static const char g_index_html[] =
 "<button class='sec' onclick='cmd(3,2,0)'>电台:关</button></div></div>"
 "<div class='card'><h2>五大模块开关</h2><div id='mods'></div></div>"
 "<div class='card'><h2>实时遥测</h2><table id='tel'></table></div>"
-"<div class='card'><h2>联调测试与维护</h2><div class='row'>"
-"<button class='sec' onclick='cmd(4,0,0)'>生成测试逮捕NPC</button>"
-"<button class='sec' onclick='cmd(5,0,0)'>生成测试追捕目标</button>"
+"<div class='card'><h2>维护</h2><div class='row'>"
 "<button class='warn' onclick='if(confirm(\"确定请求停止 PEO？清理结果请查看宿主日志。\"))cmd(7,0,0)'>请求停止</button></div></div></main>"
 "<script>"
 "let selStar=2,token='',busy=false,reading=false;"
@@ -137,8 +135,6 @@ static int valid_command(const WebRequest *cmd) {
         case PEO_CMD_SET_SCANNER:
             return cmd->arg0 >= 0 && cmd->arg0 <= 2 && cmd->arg1 == 0;
         case PEO_CMD_CANCEL_VCPD:
-        case PEO_CMD_SPAWN_TEST_ARR:
-        case PEO_CMD_SPAWN_TEST_PUR:
         case PEO_CMD_GANG_CANCEL:
         case PEO_CMD_SHUTDOWN:
             return cmd->arg0 == 0 && cmd->arg1 == 0;
@@ -365,14 +361,32 @@ int peo_phone_submit(int field, int value, void *opaque) {
     return submit_command(opaque, &cmd);
 }
 
+static int sample_display(PeoWebContext *ctx, PeoTelemetry *tel) {
+    pthread_mutex_lock(ctx->dbg_lock);
+    int ok = !stopping(ctx) &&
+             !ps5dbg_read(ctx->dbg, ctx->ctrl_va + offsetof(PeoControlPage, tel), tel, sizeof(*tel));
+    pthread_mutex_unlock(ctx->dbg_lock);
+    if (!ok) return 0;
+    ctx->hud_ticket = peo_asset_part_size(tel->hud_ticket) ? tel->hud_ticket : 0;
+    ctx->hud_age = 0;
+    return 1;
+}
+
+/* Phone snapshots usually provide this field. Keep the HUD independent of
+ * the phone switch and poll the next half promptly during a transfer. */
+uint32_t peo_hud_request(PeoWebContext *ctx) {
+    if (ctx->hud_age && (ctx->hud_ticket || ctx->hud_age >= 5)) {
+        PeoTelemetry tel;
+        if (!sample_display(ctx, &tel)) return 0;
+    }
+    ++ctx->hud_age;
+    return ctx->hud_ticket;
+}
+
 int peo_phone_snapshot(PeoPhoneState *state, void *opaque) {
     PeoWebContext *ctx = opaque;
     PeoTelemetry tel;
-    pthread_mutex_lock(ctx->dbg_lock);
-    int ok = !stopping(ctx) &&
-             !ps5dbg_read(ctx->dbg, ctx->ctrl_va + offsetof(PeoControlPage, tel), &tel, sizeof(tel));
-    pthread_mutex_unlock(ctx->dbg_lock);
-    if (!ok || !tel.resident_alive || !tel.tick_count ||
+    if (!sample_display(ctx, &tel) || !tel.resident_alive || !tel.tick_count ||
         !peo_phone_valid(PH_STARS, tel.phone.value[PH_STARS]) ||
         !peo_phone_valid(PH_GANG_SIZE, tel.phone.value[PH_GANG_SIZE])) return 0;
     /* The file publisher polls at 250 ms intervals. Don't keep showing
@@ -385,7 +399,27 @@ int peo_phone_snapshot(PeoPhoneState *state, void *opaque) {
         ctx->phone_stale_samples = 0;
     }
     *state = tel.phone;
+    ctx->radio = tel.radio;
     return 1;
+}
+
+/* Local display mailbox only. A caption-only refresh leaves an outstanding
+ * sheet intact until its reader acknowledges the part by changing ticket. */
+int peo_hud_publish(PeoWebContext *ctx, const PeoHudUpdate *update) {
+    if (!update) return 0;
+    const PeoRadioFrame *frame = &update->captions;
+    uint32_t ticket = update->asset.begin;
+    if (ticket && (!peo_asset_part_size(ticket) || ticket != update->asset.end ||
+                   ticket != ctx->hud_ticket)) return 0;
+    if ((!ticket && !frame->serial) || frame->police_count > 4 || frame->size > 2) return 0;
+    uint32_t size = ticket ? sizeof(*update) : sizeof(*frame);
+    pthread_mutex_lock(ctx->dbg_lock);
+    int ok = !stopping(ctx) &&
+        !ps5dbg_write(ctx->dbg, ctx->ctrl_va + offsetof(PeoControlPage, hud), update, size) &&
+        !ps5dbg_write(ctx->dbg, ctx->ctrl_va + offsetof(PeoControlPage, captions_end),
+                      &frame->serial, sizeof(frame->serial));
+    pthread_mutex_unlock(ctx->dbg_lock);
+    return ok;
 }
 
 static int get_status(PeoWebContext *ctx, char *body, size_t cap) {

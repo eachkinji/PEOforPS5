@@ -17,7 +17,7 @@ else:
 
 
 VERSION = "v1.5.34"
-SLUGS = ["vcpd911", "didihit", "peofpv", "peobodycam"]
+SLUGS = ["vcpd911", "didihit", "peofpv", "peobodycam", "peoradio"]
 ELF = b"\x7fELF\x02\x01\x01".ljust(18, b"\0") + b"\x3e\0".ljust(46, b"\0")
 
 
@@ -52,6 +52,7 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(names, SLUGS)
         self.assertEqual(dict(bundle.APPS)["peofpv"], "FPV 无人机")
         self.assertEqual(dict(bundle.APPS)["peobodycam"], "执法记录仪")
+        self.assertEqual(dict(bundle.APPS)["peoradio"], "Radio")
 
     def test_roundtrip_and_missing_part(self):
         path = bundle.generate(VERSION)
@@ -144,8 +145,15 @@ class BundleTest(unittest.TestCase):
 
             program.write_bytes(ELF + resident + b"".join(self.parts.values()))
             before = set(build.iterdir())
-            with patch("builtins.print"):
+            # Inert fixture bytes do not contain a symbol table. Check the
+            # staging boundary on both outcomes of the real ELF inspection.
+            with patch.object(package_phone, "check_hud_assets", side_effect=ValueError("HUD packs")):
+                with self.assertRaisesRegex(ValueError, "HUD packs"):
+                    package_phone.main()
+            self.assertFalse(target.exists())
+            with patch("builtins.print"), patch.object(package_phone, "check_hud_assets") as check:
                 package_phone.main()
+                check.assert_called_once_with(program.read_bytes())
             self.assertEqual(set(build.iterdir()) - before, {target})
             self.assertEqual(target.read_bytes(), program.read_bytes())
 

@@ -73,7 +73,7 @@ typedef struct ArrestSession {
     uint32_t grapple_ms, holster_ms, backup_ms;
     float separation;
     uint8_t signal, retried_entry, driver_ordered, reported_contact;
-    uint8_t recovery, ko_requests, test_subject, fleeing;
+    uint8_t recovery, ko_requests, fleeing;
     uint8_t getup_attempts, getup_sent, two_star_stun;
     uint8_t guard_cop, guard_suspect, keep_transport, disengaged;
     uint8_t cleared, seat_missing, reseated, restored_cuffs;
@@ -108,6 +108,9 @@ typedef struct PatrolCar {
 static PatrolCar g_patrol[32];
 static uint32_t g_patrol_ms;
 static ArrestSession g_sessions[PEO_MAX_ARREST_SLOTS];
+/* 玩家与 AI 共用排他表。保留空的 AI 会话直到真正交接，关闭自动逮捕
+ * 只会关闭 AI 会话，玩家本班的释放由 duty_field 负责。 */
+static int g_field_slot = -1;
 static RetryDelay g_retry[PEO_MAX_ARREST_SLOTS * 2];
 static unsigned g_retry_next;
 
@@ -147,12 +150,6 @@ static void log_wait(const PeoFrameCtx *ctx, const PeoConfig *cfg, const PeoPedS
              sus->slot, sus->incident_id, reason, ctx->now_ms, (unsigned)sus->wanted_level,
              (unsigned long long)sus->ref.lo, (unsigned long long)sus->ref.hi);
 }
-static PeoAsyncPedSpawn g_test_spawn;
-typedef struct TestSubject {
-    PeoEntityRef ref;
-    uint32_t slot, started_ms, incident;
-} TestSubject;
-static TestSubject g_waiting;
 
 /* 单一脚本写者。快照的每个共享字段都用原子读写，序号只用来拒绝混帧。
  * 回调不重试，不访问脚本侧数组，也不通过快照中的地址去追踪游戏对象。 */
@@ -278,7 +275,8 @@ static void *same_ped(PeoEntityRef ref, uint32_t slot) {
 static int eligible_actor(const PeoFrameCtx *ctx, void *ptr, PeoEntityRef ref,
                           uint32_t slot, int cop) {
     return ptr && ptr != ctx->player_ptr && !peo_ref_equal(ref, ctx->player_ref) &&
-           !peo_ref_equal(ref, ctx->partner_ref) && !peo_is_virtual_anchor_slot(slot) &&
+           !peo_ref_equal(ref, ctx->partner_ref) && !peo_ref_equal(ref, ctx->duty_buddy) &&
+           !peo_is_virtual_anchor_slot(slot) &&
            (!peo_is_gang_member_slot(slot) || (!cop && peo_ctrl() && peo_ctrl()->cfg.crime_report_gang_members)) &&
            !peo_ent_is_dead(ref) &&
            !peo_ped_is_fatally_injured(ref) && peo_ped_is_human(ref) &&
@@ -356,6 +354,7 @@ static enum ArrestCheck check_case(const PeoFrameCtx *ctx, void *ptr, PeoEntityR
 
 static void sync_shared_slots(void) {
     for (int i = 0; i < PEO_MAX_ARREST_SLOTS; ++i) {
+        if (i == g_field_slot) continue;
         const ArrestSession *s = &g_sessions[i];
         PeoSharedArrestSlot *out = &g_peo_shared_arrests[i];
         out->active = s->active;
@@ -374,10 +373,38 @@ static void sync_shared_slots(void) {
     }
 }
 
-static void release_test_subject(const PeoFrameCtx *ctx, PeoEntityRef ref, uint32_t slot) {
-    if (ctx && ctx->player_valid && !peo_ref_equal(ref, ctx->player_ref) &&
-        !peo_ref_equal(ref, ctx->partner_ref) && same_ped(ref, slot))
-        peo_ped_set_no_longer_needed(ref);
+int mod_arrest_field_claim(const PeoPedSnap *sus) {
+    if (g_field_slot >= 0 || !sus || !sus->slot || !peo_ref_valid(sus->ref) ||
+        peo_is_suspect_in_arrest_session(sus->slot) || mod_arrest_has_officer(sus->slot)) return 0;
+    for (int i = 0; i < PEO_MAX_ARREST_SLOTS; ++i) {
+        if (g_sessions[i].active || g_peo_shared_arrests[i].active) continue;
+        g_field_slot = i;
+        g_peo_shared_arrests[i] = (PeoSharedArrestSlot){
+            .active=1, .suspect_ref=sus->ref, .suspect_slot=sus->slot
+        };
+        PeoEntityRef empty = {0};
+        police_assignment_custody(i, sus->ref, empty, empty, empty);
+        return 1;
+    }
+    return 0;
+}
+
+int mod_arrest_field_owns(PeoEntityRef ref, uint32_t slot) {
+    if (g_field_slot < 0) return 0;
+    const PeoSharedArrestSlot *s = &g_peo_shared_arrests[g_field_slot];
+    return s->active && s->suspect_slot == slot && peo_ref_equal(s->suspect_ref, ref);
+}
+
+void mod_arrest_field_status(PeoEntityRef ref, uint32_t slot, int cuffed, int aboard) {
+    if (!mod_arrest_field_owns(ref, slot)) return;
+    g_peo_shared_arrests[g_field_slot].cuffed = !!cuffed;
+    g_peo_shared_arrests[g_field_slot].in_cruiser = !!aboard;
+}
+
+void mod_arrest_field_release(PeoEntityRef ref, uint32_t slot) {
+    if (!mod_arrest_field_owns(ref, slot)) return;
+    g_field_slot = -1;
+    sync_shared_slots();
 }
 
 /* 只接管已配对的警员和停止抵抗的同案嫌犯。外部任务仍可接手，
@@ -472,7 +499,6 @@ static void finish_session(ArrestSession *s, const PeoFrameCtx *ctx, const char 
              s->suspect_slot, s->cop_slot, (unsigned)s->stage, reason,
              (unsigned)s->grapple_paired, (unsigned)s->standing_seen, (unsigned)s->cuffs_confirmed,
              (unsigned)(s->recovery == PEO_RECOVERY_STUN), (unsigned)s->upright_confirmed);
-    if (s->test_subject) release_test_subject(ctx, s->suspect_ref, s->suspect_slot);
     peo_memset(s, 0, sizeof(*s));
     sync_shared_slots();
 }
@@ -509,11 +535,10 @@ static void abandon_session(ArrestSession *s, const PeoFrameCtx *ctx, const char
 
 void mod_arrest_init(void) {
     mod_arrest_invalidate_snapshot();
+    g_field_slot = -1;
     peo_memset(g_sessions, 0, sizeof(g_sessions));
     peo_memset(g_patrol, 0, sizeof(g_patrol));
     g_patrol_ms = 0;
-    peo_memset(&g_test_spawn, 0, sizeof(g_test_spawn));
-    g_waiting = (TestSubject){0};
     peo_memset(g_retry, 0, sizeof(g_retry));
     peo_memset(g_wait_log, 0, sizeof(g_wait_log));
     peo_memset(g_native_cuffs, 0, sizeof(g_native_cuffs));
@@ -534,11 +559,6 @@ void mod_arrest_shutdown(const PeoFrameCtx *ctx) {
         peo_memset(g_patrol, 0, sizeof(g_patrol));
         g_patrol_ms = 0;
     }
-    if (g_test_spawn.active) peo_async_ped_cancel(&g_test_spawn);
-    if (peo_ref_valid(g_waiting.ref)) {
-        release_test_subject(ctx, g_waiting.ref, g_waiting.slot);
-        g_waiting = (TestSubject){0};
-    }
     for (int i = 0; i < PEO_MAX_ARREST_SLOTS; ++i) {
         finish_session(&g_sessions[i], ctx, "shutdown");
     }
@@ -551,71 +571,6 @@ static int enabled(const PeoFrameCtx *ctx, const PeoControlPage *ctrl) {
            !(ctrl->cfg.arrest_ignore_when_wanted && ctx->player_wanted_level);
 }
 
-int mod_arrest_spawn_test(const PeoFrameCtx *ctx) {
-    if (!enabled(ctx, peo_ctrl())) return 0;
-    if (peo_ref_valid(g_waiting.ref)) {
-        peo_hud_show_text("测试嫌犯正在等待警员");
-        return 0;
-    }
-    uint64_t model_key = peo_pick_loaded_civilian_model(ctx);
-    if (!model_key) {
-        peo_hud_show_text("测试逮捕: 附近未找到已加载平民模型");
-        return 0;
-    }
-    PeoVec3 pos = ctx->player_pos;
-    pos.x += 6.0f;
-    pos.y += 4.0f;
-    int rc = peo_async_ped_start(&g_test_spawn, ctx, model_key, pos, 0.0f, 2U, 1U);
-    peo_hud_show_text(rc == 1 ? "测试逮捕: 正在生成测试嫌犯" :
-                      rc == 0 ? "测试逮捕: 生成请求忙，请稍后再试" : "测试逮捕: 未能开始生成");
-    return rc == 1;
-}
-
-static void poll_test(const PeoFrameCtx *ctx) {
-    if (!g_test_spawn.active) return;
-    PeoEntityRef ref = {0, 0};
-    void *ptr = NULL;
-    int rc = peo_async_ped_poll(&g_test_spawn, ctx, &ref, &ptr);
-    if (!rc) return;
-    if (rc == 1 && ptr && peo_ent_exists(ref) && peo_resolve_entity_ref(&ref) == ptr) {
-        uint32_t slot = peo_entity_slot(ptr);
-        int ok = slot && !peo_ped_is_armed(ref, ARREST_WEAPON_MASK) && !peo_ped_is_shooting(ref) &&
-                 peo_law_report(ctx, ref, peo_ent_coords(ref), PEO_CRIME_ASSAULT_MELEE, 1, 1);
-        if (ok) {
-            g_waiting = (TestSubject){ref, slot, ctx->now_ms, 0};
-            peo_logf("[ArrestNPC] 等待测试警员 sus=0x%X", slot);
-        } else release_test_subject(ctx, ref, slot);
-        peo_hud_show_text(ok ? "测试逮捕: 已请求派警处理无枪嫌犯" : "测试逮捕: 未请求派警");
-    } else {
-        peo_hud_show_text("测试逮捕: 未能确认生成的嫌犯");
-    }
-}
-
-/* 测试生成的嫌犯可能在 160 人快照之外。仅对原始引用及原槽查询实际案号，
- * 不对换案、消星或已失效的目标重报。配对后由会话持有到押离或中止。 */
-static int test_subject_snapshot(const PeoFrameCtx *ctx, PeoPedSnap *out) {
-    if (!peo_ref_valid(g_waiting.ref)) return 0;
-    PeoEntityRef ref = g_waiting.ref;
-    uint32_t slot = g_waiting.slot;
-    void *ptr = same_ped(ref, slot);
-    uint32_t elapsed = ctx->now_ms - g_waiting.started_ms;
-    if (ptr && elapsed < 45000U && !peo_ent_is_dead(ref) && !peo_ped_incapacitated(ctx, ref)) {
-        void *law = peo_get_c4a(slot);
-        uint32_t id = law ? peo_c4a_get_incident_id(law) : 0;
-        if (!peo_law_has_incident(id) && !g_waiting.incident && elapsed < 4000U) return 0;
-        if (peo_law_has_incident(id) && (!g_waiting.incident || g_waiting.incident == id) &&
-            peo_c4a_get_wanted_level(law) == 1 && !peo_law_case_closed(ref, id)) {
-            g_waiting.incident = id;
-            *out = (PeoPedSnap){.ref=ref, .slot=slot, .ptr=ptr, .wanted_level=1, .incident_id=id};
-            return 1;
-        }
-    }
-    peo_logf("[ArrestNPC] 结束等待测试警员 sus=0x%X ms=%u", slot, elapsed);
-    release_test_subject(ctx, ref, slot);
-    g_waiting = (TestSubject){0};
-    return 0;
-}
-
 static int in_cruiser(PeoEntityRef ped, PeoEntityRef veh) {
     return peo_ref_valid(ped) && peo_ent_exists(ped) && peo_ped_is_in_any_vehicle(ped) &&
            peo_ref_equal(peo_ped_get_vehicle(ped), veh);
@@ -626,7 +581,8 @@ static int empty_seat(PeoEntityRef veh, int seat) {
 }
 
 static int valid_cruiser(const PeoFrameCtx *ctx, PeoEntityRef veh) {
-    if (!peo_ref_valid(veh) || !peo_ent_exists(veh) || peo_ent_is_dead(veh)) return 0;
+    if (!peo_ref_valid(veh) || peo_ref_equal(veh, ctx->duty_car) ||
+        !peo_ent_exists(veh) || peo_ent_is_dead(veh)) return 0;
     void *ptr = peo_resolve_entity_ref(&veh);
     return ptr && peo_veh_is_police_ptr(ptr, veh) && peo_veh_seat_count(veh) >= 4 &&
            !in_cruiser(ctx->player_ref, veh) && !in_cruiser(ctx->partner_ref, veh);
@@ -1750,11 +1706,11 @@ static void step_session(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConf
 
 /* 返回等待分派的原因。已有归属或正在冷却的会话由会话日志负责。 */
 static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const PeoPedSnap *sus,
-                            enum ArrestPath path) {
-    if (peo_is_suspect_in_arrest_session(sus->slot)) return NULL;
+                            enum ArrestPath path, int from_player) {
+    if (!from_player && peo_is_suspect_in_arrest_session(sus->slot)) return NULL;
     if (sus->in_vehicle) return "suspect_vehicle";
     uint32_t handle = bound_officer(sus->slot);
-    int escort_only = path == TWO_STAR_CUFFED;
+    int escort_only = from_player || path == TWO_STAR_CUFFED;
     if (path == TWO_STAR_STUN && handle != NO_ARREST_OFFICER) return "native_arrest_pending";
     int recovering = !escort_only && peo_ped_down_recovery(ctx, sus->ref) != PEO_RECOVERY_NONE;
     for (size_t i = 0; i < sizeof(g_retry) / sizeof(*g_retry); ++i) {
@@ -1767,7 +1723,12 @@ static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
     if (handle != NO_ARREST_OFFICER && !cfg->arrest_native_escort) return "native_escort";
     /* Native cuffs may be observed for the first time after the animation.
      * They never authorize adopting an unknown or recycled officer. */
-    if (escort_only) {
+    if (from_player) {
+        if (handle != NO_ARREST_OFFICER || !peo_ped_is_cuffed(sus->ref) ||
+            peo_ped_is_being_arrested(sus->ref) || peo_ref_valid(peo_ped_grappler(sus->ref)) ||
+            peo_ped_is_getting_up(sus->ref) || !mobile_for_contact(sus->ref) ||
+            !peo_task_can_issue(sus->ref)) return "custody_changed";
+    } else if (escort_only) {
         const char *wait = native_custody_wait(ctx, sus, handle);
         if (wait) return wait;
     } else if ((sus->is_cuffed || peo_ped_is_cuffed(sus->ref)) &&
@@ -1795,6 +1756,7 @@ static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
     for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *cop = &ctx->peds[i];
         if (!cop->is_cop || cop->is_player || cop->is_partner || cop->is_dead || cop->in_vehicle ||
+            peo_ref_equal(cop->ref, ctx->duty_buddy) ||
             cop->is_cuffed || cop->is_being_arrested || peo_is_cop_in_arrest_session(cop->slot) ||
             !(peo_dist(center, cop->pos) <= limit)) continue;
         if (handle == NO_ARREST_OFFICER) {
@@ -1840,7 +1802,15 @@ static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
     if (!best) return blocked;
     for (int k = 0; k < PEO_MAX_ARREST_SLOTS; ++k) {
         ArrestSession *s = &g_sessions[k];
-        if (s->active) continue;
+        if (s->active || (k == g_field_slot) != from_player) continue;
+        if (from_player) {
+            if (same_ped(sus->ref, sus->slot) != sus->ptr ||
+                !peo_ped_is_cuffed(sus->ref) || mod_arrest_has_officer(sus->slot) ||
+                same_ped(best->ref, best->slot) != best->ptr) return "handoff_changed";
+            g_field_slot = -1;
+            /* 接收玩家已经施加的手铐和事件屏蔽，失败退场仍可安全释放。 */
+            s->owned_cuffs = 1;
+        }
         s->active = 1;
         s->stage = ARR_APPROACH;
         s->suspect_slot = sus->slot;
@@ -1853,23 +1823,19 @@ static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
         /* GangHit 移交时保留原有的事件屏蔽和任务保持。即使交接后未能
          * 上铐或找到警车，本会话也负责在同一引用上释放这两个标志。 */
         s->inherited_crew = (uint8_t)!!peo_is_gang_member_slot(sus->slot);
-        s->guard_suspect = s->inherited_crew;
-        if (peo_ref_equal(g_waiting.ref, sus->ref) && g_waiting.slot == sus->slot) {
-            s->test_subject = 1;
-            g_waiting = (TestSubject){0};
-        }
+        s->guard_suspect = from_player || s->inherited_crew;
         s->stage_enter_ms = s->last_seen_ms = ctx->now_ms;
         s->last_cmd_ms = ctx->now_ms - 1500U;
         s->separation = (limit > cfg->arrest_cop_detect_radius ? limit : cfg->arrest_cop_detect_radius) + 4.f;
         if (escort_only) {
-            /* 无权给二星目标发起抓捕、补铐、解铐或降低战斗威胁。 */
-            s->native_escort_stars = 2;
+            /* 仅接应已铐者。原生手铐不归本会话，玩家明确移交的除外。 */
+            s->native_escort_stars = path == TWO_STAR_CUFFED ? 2 : 0;
             s->stage = ARR_FIND_CRUISER;
             s->cuffs_confirmed = 1;
             guard_pair(s, 1);
             sync_shared_slots();
-            peo_logf("[ArrestNPC] 原生二星移交押送 sus=0x%X cop=0x%X case=0x%X bound=%u t=%u",
-                     s->suspect_slot, s->cop_slot, s->incident_id, handle != NO_ARREST_OFFICER, ctx->now_ms);
+            peo_logf("[ArrestNPC] 移交押送 sus=0x%X cop=0x%X case=0x%X player=%d bound=%u t=%u",
+                     s->suspect_slot, s->cop_slot, s->incident_id, from_player, handle != NO_ARREST_OFFICER, ctx->now_ms);
             return NULL;
         }
         note_recovery(s, ctx);
@@ -1895,6 +1861,22 @@ static const char *try_pair(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
     return "session_limit";
 }
 
+int mod_arrest_field_transfer(const PeoFrameCtx *ctx, const PeoPedSnap *sus) {
+    const PeoControlPage *ctrl = peo_ctrl();
+    if (!enabled(ctx, ctrl) || !ctx->player_on_duty || !sus ||
+        ctx->ped_count < 0 || ctx->ped_count > PEO_MAX_SCANNED_PEDS ||
+        mod_arrest_active_count() >= ctrl->cfg.arrest_max_concurrent ||
+        !mod_arrest_field_owns(sus->ref, sus->slot) || !g_peo_shared_arrests[g_field_slot].cuffed ||
+        (sus->wanted_level != 1 && sus->wanted_level != 2) ||
+        !peo_law_case_owned(sus->ref, sus->incident_id) || peo_law_case_closed(sus->ref, sus->incident_id) ||
+        same_ped(sus->ref, sus->slot) != sus->ptr) return 0;
+    enum ArrestPath path = sus->wanted_level == 1 ? ONE_STAR : TWO_STAR_CUFFED;
+    if (check_case(ctx, sus->ptr, sus->ref, sus->slot, sus->incident_id, NULL, path) != ARREST_VALID)
+        return 0;
+    police_assignment_begin(ctx);
+    return !try_pair(ctx, &ctrl->cfg, sus, path, 1) && g_field_slot < 0;
+}
+
 void mod_arrest_tick(const PeoFrameCtx *ctx) {
     police_assignment_begin(ctx);
     PeoControlPage *ctrl = peo_ctrl();
@@ -1909,18 +1891,14 @@ void mod_arrest_tick(const PeoFrameCtx *ctx) {
     const PeoConfig *cfg = &ctrl->cfg;
     ++g_native_sample;
     observe_releases(ctx);
-    poll_test(ctx);
     for (int i = 0; i < PEO_MAX_ARREST_SLOTS; ++i) {
         if (g_sessions[i].active) step_session(&g_sessions[i], ctx, cfg);
     }
 
     static ThreatPermit pending[PEO_MAX_SCANNED_PEDS];
     uint32_t count = 0;
-    PeoPedSnap test = {0};
-    int extra = test_subject_snapshot(ctx, &test);
-    for (int i = -extra; i < ctx->ped_count; ++i) {
-        const PeoPedSnap *p = i < 0 ? &test : &ctx->peds[i];
-        if (extra && i >= 0 && peo_ref_equal(p->ref, test.ref)) continue;
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *p = &ctx->peds[i];
         ThreatPermit *permit = count < PEO_MAX_SCANNED_PEDS ? &pending[count] : NULL;
         int two = p->wanted_level == 2 && cfg->arrest_native_escort;
         if ((!two && p->wanted_level != 1) || p->is_player || p->is_partner || p->is_cop || p->is_dead ||
@@ -1953,7 +1931,7 @@ void mod_arrest_tick(const PeoFrameCtx *ctx) {
         }
         remember_cruisers(ctx);
         if (mod_arrest_active_count() < cfg->arrest_max_concurrent) {
-            const char *wait = try_pair(ctx, cfg, p, path);
+            const char *wait = try_pair(ctx, cfg, p, path, 0);
             if (wait) log_wait(ctx, cfg, p, wait);
         } else if (!peo_is_suspect_in_arrest_session(p->slot))
             log_wait(ctx, cfg, p, "session_limit");

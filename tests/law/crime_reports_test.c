@@ -11,6 +11,9 @@ static unsigned sent_slots[CRIME_REPORT_CAPACITY + 1];
 static float last_y;
 static uint32_t last_crime;
 static int last_stars, civilian, indirect_count, missing;
+PeoLawResult peo_law_submit_exchange(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos, int stars) {
+    return peo_law_submit(ctx,ref,pos,PEO_CRIME_DISCHARGE_GUN,stars,0);
+}
 void peo_logf(const char *fmt, ...) { (void)fmt; }
 int peo_law_auto_allowed(const PeoFrameCtx *ctx, int one) { return !one; }
 PeoLawResult peo_law_submit(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
@@ -77,7 +80,111 @@ static void retry(uint32_t dt) {
     crime_reports_flush(&world, &cfg);
 }
 
+static void test_crowded_direct_queue(void) {
+    /* 250 ms intake throttle, ticks every 60 ms. A single volley should
+     * reach the last shooter, including across UINT32_MAX. */
+    for (int wrap=0; wrap<=1; ++wrap) {
+        setup();
+        world.now_ms = wrap ? UINT32_MAX-3950U : 0U;
+        crime_reports_begin(&world,&cfg,1);
+        for (int i=0; i<CRIME_REPORT_CAPACITY; ++i)
+            offer(i,CR_OFFICER,PEO_CRIME_DISCHARGE_GUN,3);
+        crime_reports_flush(&world,&cfg);
+        for (int t=60; t<=CRIME_REPORT_CAPACITY*300; t+=60) {
+            world.now_ms+=60;
+            busy=t%300!=0;
+            crime_reports_begin(&world,&cfg,1);
+            crime_reports_flush(&world,&cfg);
+        }
+        assert(sent==CRIME_REPORT_CAPACITY && !crime_reports_pending());
+        for (int i=0; i<sent; ++i) assert(sent_slots[i]==(unsigned)i+1);
+    }
+    /* No extra time for missing people, passive signs, a frozen tick or
+     * a queue which never drains. Recheck identity throughout the grace. */
+    for (int mode=0; mode<5; ++mode) {
+        setup();
+        offer(0, mode==0 ? CR_OPEN_GUN : CR_OFFICER,
+              mode==0 ? PEO_CRIME_ASSAULT_ARMED : PEO_CRIME_DISCHARGE_GUN,3);
+        if (mode==1) missing=1;
+        int until=mode==2 ? 6000 : mode==3 ? 3000 : 4000;
+        for (int t=0; t<until; t+=100) {
+            world.now_ms+=100;
+            crime_reports_begin(&world,&cfg,1);
+            crime_reports_flush(&world,&cfg);
+        }
+        if (mode==4) ++world.peds[0].slot;
+        missing=0;
+        retry(mode==3 ? 1001 : 1);
+        assert(!sent && !crime_reports_pending());
+    }
+}
+
 int main(void) {
+    test_crowded_direct_queue();
+    /* Both the direct lane and a separately tracked attack on the player
+     * can hold an older club or gun-butt assault at the same star level. */
+    for (int player=0;player<2;++player) {
+        setup();
+        crime_reports_begin(&world,&cfg,1);
+        CrimeReport melee={.source=CR_OFFICER, .crime=PEO_CRIME_ASSAULT_ARMED, .stars=3,
+                           .player_melee=player, .seen_ms=world.now_ms, .scene=world.peds[0].pos};
+        crime_reports_offer(&world,&cfg,&world.peds[0],melee,NULL);
+        crime_reports_flush(&world,&cfg);
+        world.now_ms+=100;
+        world.peds[0].pos.y=15;
+        crime_reports_begin(&world,&cfg,1);
+        offer(0,CR_OFFICER,PEO_CRIME_DISCHARGE_GUN,3);
+        busy=0;
+        crime_reports_flush(&world,&cfg);
+        assert(sent==1 && last_y==15 && last_crime==PEO_CRIME_DISCHARGE_GUN);
+        assert(!crime_reports_pending());
+    }
+    /* Sixteen visible weapons cannot discard the only witnessed shooting. */
+    setup();
+    crime_reports_begin(&world,&cfg,1);
+    for (int i=0; i<CRIME_REPORT_CAPACITY; ++i)
+        offer(i,CR_OPEN_GUN,PEO_CRIME_ASSAULT_ARMED,3);
+    assert(offer(CRIME_REPORT_CAPACITY,CR_OFFICER,PEO_CRIME_DISCHARGE_GUN,3).deferred);
+    busy=0;
+    crime_reports_flush(&world,&cfg);
+    assert(sent==1 && sent_slots[0]==CRIME_REPORT_CAPACITY+1 && last_crime==PEO_CRIME_DISCHARGE_GUN);
+    retry(250);
+    assert(sent==2 && sent_slots[1]==1);
+    /* A witnessed offence beats an incidental higher-star carry in either
+     * scan order. Direct reports remain FIFO with respect to each other. */
+    for (int reverse=0;reverse<2;++reverse) {
+        setup();
+        crime_reports_begin(&world,&cfg,1);
+        offer(0,CR_OPEN_GUN,PEO_CRIME_ASSAULT_ARMED,3);
+        if (reverse) offer(1,CR_OPEN_GUN,PEO_CRIME_ASSAULT_ARMED,3);
+        offer(1,CR_DUTY,PEO_CRIME_ASSAULT_MELEE,1);
+        if (!reverse) offer(1,CR_OPEN_GUN,PEO_CRIME_ASSAULT_ARMED,3);
+        offer(2,CR_OFFICER,PEO_CRIME_DISCHARGE_GUN,3);
+        busy=0;
+        crime_reports_flush(&world,&cfg);
+        assert(sent==1 && sent_slots[0]==2 && last_crime==PEO_CRIME_ASSAULT_MELEE);
+        retry(250);
+        assert(sent==2 && sent_slots[1]==3);
+        retry(250);
+        assert(sent==3 && sent_slots[2]==1 && !crime_reports_pending());
+    }
+    for (int mode = 0; mode < 5; ++mode) {
+        setup();
+        cfg.callout_mask = 1U << CO_VEHICLE;
+        CrimeReport road = {.source=CR_OFFICER, .crime=PEO_CRIME_DANGEROUS_DRIVING,
+                            .stars=1, .nonlethal=1, .observed_driving=1, .scene=world.peds[0].pos};
+        assert(crime_reports_offer(&world, &cfg, &world.peds[0], road, NULL).deferred);
+        assert(crime_reports_direct_pending(&world.peds[0]));
+        if (mode == 1) cfg.callout_mask = 0;
+        if (mode == 2) cfg.crime_enabled = 0;
+        if (mode == 3) offer(0, CR_OFFICER, PEO_CRIME_DISCHARGE_GUN, 3);
+        if (mode == 4) offer(0, CR_OFFICER, PEO_CRIME_ASSAULT_MELEE, 1);
+        retry(250);
+        assert(sent == (mode != 1 && mode != 2) && !crime_reports_pending());
+        if (!mode) assert(last_crime == PEO_CRIME_DANGEROUS_DRIVING && last_stars == 1);
+        if (mode == 3) assert(last_crime == PEO_CRIME_DISCHARGE_GUN);
+        if (mode == 4) assert(last_crime == PEO_CRIME_ASSAULT_MELEE);
+    }
     for (int i = 0; i < 2; ++i) {
         setup();
         offer(0, CR_OPEN_GUN, PEO_CRIME_ASSAULT_ARMED, 3);

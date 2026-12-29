@@ -1,4 +1,4 @@
-/* Exercise the real pursuit state machine with independently delayed car and seat replies. */
+/* Exercise the real pursuit state machine with independently observed driver and seat replies. */
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -12,111 +12,31 @@ static const PeoVec3 parked = {86, 49, 5};
 static struct {
     _Alignas(16) uint64_t padding;
     uintptr_t owner;
-    int attempts, releases, result, queued, invalid_road, no_car, seats, held;
-    int driver_held, wrecked, replaced_slot_on_raise, exit_on_start;
-    int driver_reqs, canceled, seat_busy, warps, cars_freed, drivers_freed;
-    int reports, drives, flees, exit_after_report;
+    int no_car, wrecked, replaced_slot_on_raise, exit_on_start;
+    int drives, flees;
     int owned, closed, clears, starts, active_ticks, reinforces, raises, stars, replaced_on_raise;
     int ignored_raises, searching;
     int fleeing, spotted, ragdoll, incapacitated, dead, arrested, combat, shooting, is_gang;
     int task_busy, taken_on_dispatch, seat_unreadable, dispatch_deferred;
-    int patrols, patrol_checks;
+    int patrols, patrol_checks, allow, unverified;
     PeoDownRecovery recovery;
     uint32_t incident, slot;
     float speed, car_speed, drive_speed;
     PeoVec3 current, flee_origin;
-    uint64_t models[4];
-    PeoVec3 pos;
-    float heading;
     PeoEntityRef seat, riding;
 } sim;
 
-int peo_path_closest_veh_node(PeoVec3 probe, PeoVec3 *out, float *heading) {
-    /* Facing west at pi/2, origin (100, 50, 5). */
-    assert(peo_dist_sq(probe, (PeoVec3){84, 50, 5}) < 0.001f);
-    *out = (PeoVec3){85, 48, 5};
-    *heading = sim.invalid_road ? NAN : -1.25f;
-    return 1;
-}
-void peo_async_veh_start(PeoAsyncVehLoad *load, uint64_t key, PeoVec3 pos, float heading, uint32_t now) {
-    assert(key && !load->model_key && sim.attempts == sim.releases && sim.attempts < 4);
-    for (int i = 0; i < sim.attempts; ++i) assert(sim.models[i] != key);
-    sim.models[sim.attempts++] = load->model_key = key;
-    sim.pos = pos;
-    sim.heading = heading;
-}
-int peo_async_veh_poll(PeoAsyncVehLoad *load, uint32_t now, PeoEntityRef *out) {
-    assert(load->model_key && frame.player_valid);
-    if (sim.queued || sim.result == 1) load->submitted = 1;
-    *out = sim.result == 1 ? car : (PeoEntityRef){0};
-    return sim.result;
-}
-void peo_async_veh_release(PeoAsyncVehLoad *load) {
-    assert(frame.player_valid);
-    if (load->model_key) ++sim.releases;
-    memset(load, 0, sizeof(*load));
-}
-int peo_async_ped_start(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx, uint64_t key, PeoVec3 pos,
-                        float heading, uint8_t tag, uint8_t extra) {
-    assert(sim.held && !req->active && key && heading == sim.heading);
-    assert(peo_dist_sq(parked, pos) == 6.25f);
-    ++sim.driver_reqs;
-    req->active = 1;
-    return 1;
-}
-int peo_async_ped_poll(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx, PeoEntityRef *out, void **ptr) {
-    assert(req->active);
-    req->active = 0;
-    *out = npc;
-    *ptr = &sim;
-    return 1;
-}
-void peo_async_ped_cancel(PeoAsyncPedSpawn *req) {
-    if (req->active) ++sim.canceled;
-    req->active = 0;
-}
-void peo_ped_set_into_vehicle(PeoEntityRef person, PeoEntityRef vehicle, int seat) {
-    assert(peo_ref_equal(person, npc) && peo_ref_equal(vehicle, car) && seat == -1);
-    assert(!peo_ref_valid(sim.seat) && !peo_ref_valid(sim.riding) && !sim.seat_busy && sim.held);
-    ++sim.warps;
-}
-int peo_law_report(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
-                   uint32_t crime, int stars, int nonlethal) {
-    assert(peo_ref_equal(npc, ref) && peo_ref_equal(sim.seat, npc) && peo_ref_equal(sim.riding, car));
-    assert(stars == page.cfg.pursuit_test_stars && sim.held && sim.driver_held);
-    sim.stars = stars;
-    ++sim.reports;
-    if (sim.exit_after_report) sim.seat = (PeoEntityRef){0};
-    return 1;
-}
 void peo_task_veh_drive_wander(PeoEntityRef ref, PeoEntityRef vehicle, float speed, int style) {
-    assert(sim.reports == 1 && peo_ref_equal(sim.seat, ref) && peo_ref_equal(sim.riding, vehicle));
+    assert(peo_ref_equal(sim.seat, ref) && peo_ref_equal(sim.riding, vehicle));
     sim.drive_speed = speed;
     ++sim.drives;
 }
 void peo_task_veh_flee_coord(PeoEntityRef ref, PeoEntityRef vehicle, PeoVec3 pos, float speed) {
-    assert(sim.reports == 1 && peo_ref_equal(sim.seat, ref) && peo_ref_equal(sim.riding, vehicle));
+    assert(peo_ref_equal(sim.seat, ref) && peo_ref_equal(sim.riding, vehicle));
     sim.drive_speed = speed;
     sim.flee_origin = pos;
     ++sim.drives;
     ++sim.flees;
-}
-static void hold_entity(PeoEntityRef ref, int on) {
-    if (peo_ref_equal(ref, car)) sim.held = on;
-    else {
-        assert(peo_ref_equal(ref, npc));
-        sim.driver_held = on;
-    }
-}
-static void release_car(PeoEntityRef ref) {
-    assert(frame.player_valid && peo_ref_equal(ref, car) && !sim.no_car);
-    sim.held = 0;
-    ++sim.cars_freed;
-}
-static void release_driver(PeoEntityRef ref) {
-    assert(frame.player_valid && peo_ref_equal(ref, npc) && sim.slot == 9U && sim.driver_held);
-    sim.driver_held = 0;
-    ++sim.drivers_freed;
 }
 static PeoEntityRef occupied_seat(void) {
     assert(!sim.wrecked && !sim.no_car);
@@ -159,6 +79,10 @@ int peo_law_police_sight(const PeoFrameCtx *ctx, PeoEntityRef ref, uint32_t id) 
     assert(ctx == &frame && peo_ref_equal(ref, npc) && id == sim.incident);
     return sim.spotted && !peo_law_searching(ref, id);
 }
+int peo_law_response(const PeoPedSnap *p, PeoLawResponse *out) {
+    *out=(PeoLawResponse){.visible=!sim.unverified && sim.spotted, .pos=sim.current};
+    return sim.owned;
+}
 void peo_law_pursuit_active(const PeoFrameCtx *ctx, PeoEntityRef ref, uint32_t id) {
     assert(ctx == &frame && peo_ref_equal(ref, npc) && id == sim.incident && !sim.closed);
     ++sim.active_ticks;
@@ -182,22 +106,11 @@ void peo_raise_wanted(void *ptr, int level) {
 
 #define peo_ctrl() (&page)
 #define peo_memset memset
-#define peo_hud_show_text(...) ((void)0)
 #define peo_logf(...) ((void)0)
 #define peo_rand_range(a,b) (((a)+(b))/2)
-#define peo_rand_u32() 2U
-#define peo_pick_loaded_civilian_model(ctx) 1ULL
-#define peo_ent_heading(ref) 1.57079633f
 #define peo_ent_coords(ref) (peo_ref_equal(ref, car) ? parked : sim.current)
 #define peo_ent_exists(ref) (peo_ref_equal((ref), npc) || peo_ref_equal((ref), patrol) || \
                              (peo_ref_equal((ref), car) && !sim.no_car))
-#define peo_ent_set_mission hold_entity
-#define peo_veh_seat_count(ref) sim.seats
-#define peo_veh_set_on_ground(ref) ((void)0)
-#define peo_veh_set_engine_on(ref,on) ((void)0)
-#define peo_veh_set_no_longer_needed release_car
-#define peo_ped_set_no_longer_needed release_driver
-#define peo_veh_seat_free(ref,seat) (!sim.seat_busy)
 #define peo_veh_ped_in_seat(ref,index) occupied_seat()
 #define peo_ped_is_in_any_vehicle(ref) peo_ref_valid(sim.riding)
 #define peo_ped_get_vehicle(ref) sim.riding
@@ -229,7 +142,7 @@ void peo_raise_wanted(void *ptr, int level) {
 /* Progress attribution is exercised against real modules in the law integration suite. */
 void patrol_progress_reset(void) {}
 void patrol_progress_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {}
-int patrol_progress_allow(const PeoFrameCtx *ctx, const PeoPedSnap *p) { return 0; }
+int patrol_progress_allow(const PeoFrameCtx *ctx, const PeoPedSnap *p) { return sim.allow; }
 
 static void reset(void) {
     mod_pursuit_init();
@@ -249,147 +162,10 @@ static void reset(void) {
     sim.speed = 10.0f;
     sim.fleeing = 1;
     sim.spotted = 1;
-    sim.seats = 4;
-    sim.result = 1;
 }
 static void tick(uint32_t delta) {
     frame.now_ms += delta;
     mod_pursuit_tick(&frame);
-}
-static void check_done(void) {
-    assert(!sim.held && !sim.driver_held && g_test.stage == TEST_IDLE && sim.releases == sim.attempts);
-}
-static void test_dispatch(void) {
-    reset();
-    assert(mod_pursuit_spawn_test(&frame) && !mod_pursuit_spawn_test(&frame));
-    assert(sim.heading == -1.25f && peo_dist_sq(sim.pos, (PeoVec3){85, 48, 5}) == 0);
-    sim.result = -1;
-    for (int i = 0; i < 3; ++i) tick(10000);
-    assert(sim.attempts == 4 && sim.releases == 3);
-    for (int i = 0; i < 4; ++i) assert(sim.models[i] == g_pur_test_vehs[(2+i)%4]);
-    sim.result = 0;
-    sim.queued = 1;
-    tick(9500);
-    assert(!sim.driver_reqs && sim.attempts == 4 && sim.releases == 3);
-    sim.result = 1;
-    tick(7500); tick(50); tick(50);
-    assert(sim.warps == 1 && sim.driver_reqs == 1 && !sim.reports);
-    tick(499);
-    assert(sim.warps == 1);
-    tick(1);
-    assert(sim.warps == 2);
-    sim.seat = npc;
-    tick(500);
-    assert(!sim.reports && sim.warps == 2);
-    sim.riding = car;
-    tick(100); tick(300);
-    assert(g_test.stage == TEST_IDLE && sim.releases == sim.attempts && sim.held && sim.driver_held);
-    assert(sim.reports == 1 && sim.drives == 1 && mod_pursuit_active_count() == 1);
-    /* Keep both entities available through successive backup rounds. */
-    for (int i = 0; i < 156; ++i) {
-        tick(250);
-        assert(sim.held && sim.driver_held && !sim.cars_freed && !sim.drivers_freed);
-    }
-    assert(sim.reinforces == 2 && !sim.raises && sim.drives == 1);
-    sim.closed = 1;
-    tick(250);
-    mod_pursuit_shutdown(&frame);
-    check_done();
-    assert(sim.cars_freed == 1 && sim.drivers_freed == 1);
-}
-static void test_driver_lifetime(void) {
-    for (int i = 0; i < 8; ++i) {
-        reset();
-        page.cfg.pursuit_test_stars = 2;
-        page.cfg.pursuit_legacy_timing = 1;
-        assert(mod_pursuit_spawn_test(&frame));
-        tick(20); tick(20); tick(20);
-        sim.exit_on_start = i == 0;
-        sim.seat = npc;
-        sim.riding = car;
-        tick(250);
-        if (i == 0) assert(!sim.drives && !mod_pursuit_active_count());
-        else assert(sim.drives == 1 && sim.held && sim.driver_held);
-        if (i == 1) frame.mission_suspended = 1;
-        if (i == 2) page.cfg.pursuit_enabled = 0;
-        if (i == 3) {
-            frame.player_valid = 0;
-            tick(250);
-            assert(sim.held && sim.driver_held && !mod_pursuit_active_count());
-            frame.player_valid = 1;
-        }
-        if (i == 4) sim.wrecked = 1;
-        if (i == 5) sim.replaced_slot_on_raise = 1;
-        if (i == 6) frame.partner_ref = npc;
-        if (i == 7) frame.player_ref = (PeoEntityRef){55, 66};
-        tick(60000);
-        assert(!sim.reinforces && !mod_pursuit_active_count());
-        mod_pursuit_shutdown(&frame);
-        assert(sim.cars_freed == 1 && sim.drivers_freed == (i != 5 && i != 6));
-    }
-    puts("PASS pursuit driver and car ownership, stale slot, wreck, world change and cancellation");
-}
-static void test_load_failures(void) {
-    reset();
-    sim.invalid_road = 1;
-    assert(mod_pursuit_spawn_test(&frame));
-    assert(sim.heading == 1.57079633f && peo_dist_sq(sim.pos, (PeoVec3){84, 50, 5}) < 0.001f);
-    sim.result = -1;
-    for (int i = 0; i < 8; ++i) tick(50);
-    check_done();
-    assert(sim.attempts == 4 && !sim.driver_reqs);
-    for (int i = 0; i < 5; ++i) {
-        reset();
-        assert(mod_pursuit_spawn_test(&frame));
-        if (i == 0) { sim.queued = 1; sim.result = -1; }
-        if (i == 1) sim.no_car = 1;
-        if (i == 2) sim.seats = 0;
-        if (i == 3) sim.seat = frame.player_ref;
-        if (i == 4) sim.result = 0;
-        tick(i == 4 ? 70000 : 50);
-        check_done();
-        assert(sim.attempts == 1 && !sim.driver_reqs && sim.cars_freed == (i == 2 || i == 3));
-    }
-}
-static void test_seat_failures(void) {
-    for (int i = 0; i < 4; ++i) {
-        reset();
-        assert(mod_pursuit_spawn_test(&frame));
-        tick(20); tick(20);
-        sim.seat_busy = 1;
-        tick(20);
-        assert(!sim.warps);
-        sim.seat_busy = 0;
-        tick(100);
-        assert(sim.warps == 1);
-        if (i == 0) sim.seat = (PeoEntityRef){npc.lo, npc.hi + 1};
-        if (i == 1) sim.riding = (PeoEntityRef){car.lo, car.hi + 1};
-        if (i == 2) sim.riding = car;
-        if (i == 3) { sim.riding = car; sim.seat = npc; sim.exit_after_report = 1; }
-        tick(600); tick(800);
-        check_done();
-        assert(sim.warps == 1 && sim.reports == (i == 3) && !sim.drives);
-        assert(sim.cars_freed == 1 && sim.drivers_freed == 1);
-    }
-}
-static void test_cancel(void) {
-    reset();
-    assert(mod_pursuit_spawn_test(&frame));
-    frame.player_valid = 0;
-    tick(50);
-    assert(!sim.releases);
-    frame.player_valid = 1;
-    tick(50);
-    check_done();
-    assert(!sim.driver_reqs);
-    reset();
-    assert(mod_pursuit_spawn_test(&frame));
-    tick(100); tick(100);
-    frame.mission_suspended = 1;
-    tick(50); tick(50);
-    mod_pursuit_shutdown(&frame);
-    check_done();
-    assert(sim.canceled == 1 && sim.cars_freed == 1 && !sim.warps);
 }
 static void setup_one_star(int owned) {
     reset();
@@ -406,6 +182,52 @@ static void track_one_star(int owned) {
     assert(sim.starts == 1 && mod_pursuit_active_count() == 1);
 }
 
+static void setup_driver(int stars) {
+    setup_one_star(1);
+    sim.stars = frame.peds[0].wanted_level = stars;
+    sim.riding = car;
+    sim.seat = npc;
+    sim.car_speed = 10.f;
+    frame.peds[0].in_vehicle = 1;
+}
+
+static void test_driver_lifetime(void) {
+    for (int i = 0; i < 8; ++i) {
+        setup_driver(2);
+        sim.exit_on_start = i == 0;
+        tick(250);
+        if (i == 0) assert(!sim.drives && !mod_pursuit_active_count());
+        else assert(sim.drives == 1 && mod_pursuit_active_count());
+        if (i == 1) frame.mission_suspended = 1;
+        if (i == 2) page.cfg.pursuit_enabled = 0;
+        if (i == 3) frame.player_valid = 0;
+        if (i == 4) sim.wrecked = 1;
+        if (i == 5) sim.replaced_slot_on_raise = 1;
+        if (i == 6) frame.partner_ref = npc;
+        if (i == 7) frame.player_ref = (PeoEntityRef){55, 66};
+        frame.ped_count = 0;
+        tick(60000);
+        if (i == 1) assert(find_track(npc)->paused == SUSPENDED);
+        else assert(!mod_pursuit_active_count());
+        assert(!sim.reinforces && sim.drives <= 1);
+        mod_pursuit_shutdown(&frame);
+        assert(!mod_pursuit_active_count());
+    }
+    puts("PASS pursuit driver, stale slot, wreck, world change and cancellation");
+}
+
+static void test_dispatch(void) {
+    setup_driver(3);
+    page.cfg.pursuit_legacy_timing = 0;
+    tick(250);
+    assert(sim.drives == 1 && mod_pursuit_active_count() == 1);
+    frame.ped_count = 0; /* live driver, temporarily absent from the patrol sample */
+    for (int i = 0; i < 156; ++i) tick(250);
+    assert(sim.reinforces == 2 && !sim.raises && sim.drives == 1);
+    sim.closed = 1;
+    tick(250);
+    assert(!mod_pursuit_active_count());
+}
 static void test_changed_component_owner(void) {
     setup_one_star(1);
     sim.owner = (uintptr_t)&page;
@@ -433,7 +255,6 @@ static void test_search_visibility(void) {
     sim.searching = 1;
     sim.seat = npc;
     sim.riding = car;
-    sim.reports = 1;
     tick(1000); tick(14000);
     assert(!sim.drives && !sim.raises && sim.reinforces == 1 && sim.active_ticks == 1);
     assert(find_track(npc)->elapsed_ms == 59000);
@@ -516,17 +337,11 @@ static void test_search_expiry(void) {
         assert(!mod_pursuit_active_count() && sim.starts == 1 && sim.clears == !combat);
         assert(!sim.reinforces && !sim.raises);
     }
-    reset();
-    sim.owned = sim.searching = 1;
-    assert(mod_pursuit_spawn_test(&frame));
-    tick(20); tick(20); tick(20);
-    sim.seat = npc;
-    sim.riding = car;
-    tick(250); tick(250);
-    assert(sim.drives == 1 && sim.reports == 1 && !sim.starts && !sim.active_ticks);
-    tick(15000);
-    assert(!sim.reinforces && !sim.raises && sim.cars_freed == 1 && sim.drivers_freed == 1);
-    puts("PASS search timeout, mission suspension, open combat and test driver cleanup");
+    setup_driver(2);
+    sim.searching = 1;
+    tick(250); tick(15000);
+    assert(!sim.drives && !sim.starts && !sim.active_ticks && !sim.reinforces && !sim.raises);
+    puts("PASS search timeout, mission suspension, open combat and no blind driver orders");
 }
 
 static void test_stop_pursuit(void) {
@@ -590,15 +405,11 @@ static void test_case_assignment(void) {
     tick(250); tick(60000);
     assert(sim.starts == 1 && !sim.raises && !sim.reinforces && !mod_pursuit_active_count());
     for (int assign = 0; assign < 2; ++assign) {
-        reset();
-        sim.incident = 0;
-        assert(mod_pursuit_spawn_test(&frame));
-        tick(20); tick(20); tick(20);
-        sim.seat = npc;
-        sim.riding = car;
+        setup_driver(2);
+        sim.incident = frame.peds[0].incident_id = 0;
         tick(250); tick(3750);
-        assert(sim.drives == 1 && mod_pursuit_active_count() == 1 && !sim.starts);
-        if (assign) sim.incident = 15;
+        assert(!sim.drives && !mod_pursuit_active_count() && !sim.starts);
+        if (assign) sim.incident = frame.peds[0].incident_id = 15;
         tick(250);
         assert(mod_pursuit_active_count() == (unsigned)assign && !sim.reinforces && !sim.raises);
         if (assign) assert(find_track(npc)->elapsed_ms == 0 && find_track(npc)->incident == 15);
@@ -628,7 +439,6 @@ static void test_handoff(void) {
     sim.replaced_on_raise = 1;
     tick(60000);
     assert(sim.raises == 1 && !sim.reinforces && !mod_pursuit_active_count());
-    assert(!sim.cars_freed && !sim.drivers_freed);
     puts("PASS closed case, replacement, officer takeover and passenger exclusion");
 }
 
@@ -678,7 +488,6 @@ static void test_pause_resume(void) {
     track_one_star(1);
     sim.seat = npc;
     sim.riding = car;
-    sim.reports = 1;
     sim.speed = 0.f;
     sim.car_speed = 9.f;
     sim.fleeing = 0;
@@ -709,7 +518,7 @@ static void test_pause_resume(void) {
 
 static void test_per_star_steps(void) {
     reset();
-    assert(!page.cfg.pursuit_legacy_timing && page.cfg.pursuit_test_stars == 3);
+    assert(!page.cfg.pursuit_legacy_timing);
     setup_one_star(1);
     page.cfg.pursuit_legacy_timing = 0;
     page.cfg.pursuit_max_requests = 2;
@@ -818,16 +627,7 @@ static void test_recovering_and_coverage(void) {
 }
 
 static void test_escape_reissue(void) {
-    reset();
-    page.cfg.pursuit_test_distance = 30.f;
-    page.cfg.pursuit_test_snap_road = 0;
-    page.cfg.pursuit_test_stars = 4;
-    assert(mod_pursuit_spawn_test(&frame));
-    assert(peo_dist_sq(sim.pos, (PeoVec3){70, 50, 5}) < 0.001f);
-    tick(20); tick(20); tick(20);
-    sim.seat = npc;
-    sim.riding = car;
-    sim.car_speed = 10.f;
+    setup_driver(4);
     tick(250);
     assert(sim.stars == 4 && sim.drives == 1 && !sim.flees && sim.drive_speed == 20.f);
     frame.ped_count = 1;
@@ -858,14 +658,12 @@ static void test_escape_reissue(void) {
     tick(250);
     assert(sim.flees == 3 && !mod_pursuit_active_count());
     mod_pursuit_shutdown(&frame);
-    check_done();
-    puts("PASS pursuit test spawn, escape speed and reissue with seat and sight checks");
+    puts("PASS pursuit escape speed and reissue with seat and sight checks");
 }
 
 static void setup_crew_driver(void) {
     setup_one_star(1);
     frame.now_ms = UINT32_MAX - 600U;
-    sim.reports = 1;
     sim.riding = car;
     sim.seat = npc;
     sim.car_speed = 10.f;
@@ -994,17 +792,27 @@ static void test_skip_gang_member(void) {
 }
 
 int main(void) {
+    setup_driver(2);
+    page.cfg.pursuit_response_mode = PEO_RESPONSE_ASSISTED;
+    sim.allow = sim.dispatch_deferred = sim.unverified = 1;
+    tick(250);
+    assert(!sim.reinforces);
+    sim.unverified = 0;
+    tick(250);
+    assert(sim.reinforces == 1 && !g_assist_tried);
+    sim.dispatch_deferred = 0;
+    tick(250);
+    assert(sim.reinforces == 2 && g_assist_tried);
+    tick(750);
+    assert(sim.reinforces == 2);
+    tick(250);
+    assert(sim.reinforces == 3);
     for (int mode = 1; mode <= 4; ++mode) {
-        reset();
+        setup_driver(2);
         page.cfg.pursuit_response_mode = (uint8_t)mode;
-        assert(mod_pursuit_spawn_test(&frame));
-        tick(20); tick(20); tick(20);
-        sim.seat = npc;
-        sim.riding = car;
         tick(250);
-        check_done();
         tick(15000);
-        assert(sim.reports == 1 && sim.drives == 1 && !sim.flees);
+        assert(!sim.drives && !sim.flees);
     }
     test_recovering_and_coverage();
     test_skip_gang_member();
@@ -1013,9 +821,6 @@ int main(void) {
     test_driver_handoff();
     test_dispatch();
     test_driver_lifetime();
-    test_load_failures();
-    test_seat_failures();
-    test_cancel();
     test_changed_component_owner();
     test_search_visibility();
     test_police_sight_required();
@@ -1026,6 +831,6 @@ int main(void) {
     test_pause_resume();
     test_visible_driver_dispatch();
     test_promotion_retry();
-    puts("PASS pursuit car retries, queue timeout, driver/seat confirmation and cleanup");
+    puts("PASS pursuit coverage, driver/seat confirmation and cleanup");
     return 0;
 }

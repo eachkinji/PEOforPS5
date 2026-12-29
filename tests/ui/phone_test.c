@@ -102,6 +102,11 @@ void peo_pad_disable_action(uint32_t key) {
     if (key == PS5_INPUT_FRONTEND_DOWN) action_masked |= 512U;
     if (key == 0x4CF871D0U) action_masked |= 1024U;
     if (key == 0x972F8D1EU) action_masked |= 2048U;
+    if (key == PS5_INPUT_FRONTEND_ACCEPT) action_masked |= 4096U;
+    if (key == 0xCEFD9220U) action_masked |= 8192U;
+    if (key == 0xFEFAB9B4U) action_masked |= 16384U;
+    if (key == 0xAC4BD4F1U) action_masked |= 32768U;
+    if (key == 0x8FFC75D6U) action_masked |= 65536U;
 }
 int peo_ped_is_phone_active(PeoEntityRef ref) { return phone && phone_state != 9 && phone_state != 13 && phone_state != 14; }
 int peo_mobile_begin_call(PeoEntityRef ref) {
@@ -117,7 +122,8 @@ void peo_mobile_set_state(PeoEntityRef ref, int state) {
 }
 int peo_mobile_get_state(PeoEntityRef ref) { assert(frame.player_valid); return phone ? phone_state : -1; }
 void peo_mobile_destroy(PeoEntityRef ref) { assert(phone && phone_state == 8); ++phone_destroys; phone = 0; phone_state = -1; }
-int peo_ped_is_in_any_vehicle(PeoEntityRef ref) { return 0; }
+static int in_vehicle;
+int peo_ped_is_in_any_vehicle(PeoEntityRef ref) { return in_vehicle; }
 int peo_ped_is_shooting(PeoEntityRef ref) { return 0; }
 void peo_ped_holster(PeoEntityRef ref) { (void)ref; ++holster_count; if (!holster_delayed) armed = 0; }
 uint32_t peo_speech_pick_gang_voice_hash(const PeoFrameCtx *ctx, PeoEntityRef t) { (void)ctx; (void)t; return 0x11223344U; }
@@ -217,8 +223,6 @@ void mod_callvcpd_set_selected_stars(uint8_t stars) {}
 void mod_callvcpd_set_scanner_override(uint8_t mode) { page.tel.scanner_override = mode; }
 void mod_callvcpd_set_crime_index(uint16_t idx) {}
 void mod_arrest_invalidate_snapshot(void) {}
-int mod_arrest_spawn_test(const PeoFrameCtx *ctx) { return 1; }
-int mod_pursuit_spawn_test(const PeoFrameCtx *ctx) { return 1; }
 void mod_callvcpd_cancel_all(const PeoFrameCtx *ctx) {}
 void mod_gang_hit_cancel_all(const PeoFrameCtx *ctx) { ++gang_cancel_count; gang_phase = PEO_GANG_PHASE_IDLE; }
 
@@ -940,6 +944,214 @@ static void test_vcpd_shortcut(void) {
     puts("PASS VCPD shortcut, HUD levels, mode exclusivity, input grace, phone and mission guards");
 }
 
+static int panel_press(uint32_t buttons, uint32_t direction) {
+    hw_buttons = buttons;
+    native_down = direction;
+    native_edge = 0; /* Front-end edge may have passed before the script runs. */
+    frame.now_ms += 50;
+    mod_phone_ui_script_tick(&frame);
+    int event = mod_phone_ui_take_panel();
+    assert(mod_phone_ui_take_panel() == DUTY_PANEL_NONE);
+    return event;
+}
+
+static int panel_hold(uint32_t buttons, uint32_t direction) {
+    for (int i = 0; i < 10; ++i) assert(!panel_press(buttons, direction));
+    return panel_press(buttons, direction);
+}
+
+static void test_duty_shortcuts(void) {
+    const uint32_t right = PS5_INPUT_FRONTEND_RIGHT, l1 = PS5_IO_PAD_BTN_L1;
+    int saved_slot = primary_slot;
+    primary_slot = 1;
+    phone = 0; phone_state = -1;
+    page.cfg.vcpd_phone_app_enabled = 0;
+    assert(!panel_hold(0, right)); /* no inherited hold on connection */
+    assert(!panel_press(0, 0));
+    action_masked = 0;
+    assert(!panel_press(0, right) && !panel_press(0, right) && !panel_press(0, 0));
+    assert(!action_masked); /* ordinary taps still reach the game */
+    frame.player_on_duty = 1;
+    const uint32_t old[] = {PS5_IO_PAD_BTN_TRIANGLE, PS5_IO_PAD_BTN_CROSS,
+                            PS5_IO_PAD_BTN_CIRCLE, PS5_IO_PAD_BTN_SQUARE};
+    for (unsigned i = 0; i < sizeof(old) / sizeof(old[0]); ++i) {
+        assert(!panel_press(l1 | old[i], 0) && !panel_press(0, 0));
+        assert(!panel_press(old[i], 0) && !panel_press(0, 0));
+    }
+    assert(!panel_hold(l1, right) && !panel_hold(0, right)); /* release both to rearm */
+    assert(!panel_press(0, 0) && !action_masked);
+    assert(!panel_hold(PS5_IO_PAD_BTN_R2, right)); /* aiming/shooting on foot */
+    assert(!panel_press(0, 0));
+    assert(!panel_press(0, right) && !panel_press(PS5_IO_PAD_BTN_CROSS, right));
+    assert(!panel_hold(0, right) && !panel_press(0, 0)); /* another key cancels */
+    waink_running = 1;
+    assert(!panel_hold(0, right));
+    waink_running = 0;
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    phone = 1; phone_state = PEO_PHONE_APP;
+    assert(!panel_hold(0, right));
+    phone = 0; phone_state = -1;
+    assert(!panel_press(0, 0));
+    g_native_fpv.owner = 1;
+    g_native_fpv.mode = 3;
+    assert(!panel_hold(0, right));
+    fpv_native_reset();
+    assert(!panel_press(0, 0));
+    g_fpv_command = ((uint64_t)frame.now_ms << 32) | 2U;
+    assert(!panel_press(0, right));
+    fpv_pad_disable();
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    assert(!panel_press(0, right));
+    primary_slot = 2;
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    frame.mission_suspended = 1;
+    assert(!panel_press(0, right));
+    frame.mission_suspended = 0;
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    frame.player_on_duty = 0;
+    frame.player_wanted_level = 1;
+    assert(!panel_hold(0, right));
+    frame.player_wanted_level = 0;
+    assert(!panel_press(0, 0));
+    frame.now_ms += PHONE_FRESH_MS;
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    primary_slot = saved_slot;
+    page.cfg.vcpd_phone_app_enabled = 1;
+    mod_phone_ui_script_tick(&frame);
+    puts("PASS standalone duty hold, L1 passthrough, phone, WAiNK, FPV and ownership guards");
+}
+
+static void test_duty_panel(void) {
+    const uint32_t right = PS5_INPUT_FRONTEND_RIGHT, accept = PS5_IO_PAD_BTN_CROSS,
+                   back = PS5_IO_PAD_BTN_CIRCLE, gas = PS5_IO_PAD_BTN_R2;
+    int saved_slot = primary_slot;
+    primary_slot = 1;
+    page.cfg.vcpd_phone_app_enabled = 0;
+    frame.now_ms = UINT32_MAX - 300U;
+    assert(!panel_press(0, 0));
+    action_masked = 0;
+    assert(panel_hold(0, right) == DUTY_PANEL_MENU); /* off shift, clock wrap */
+    assert((action_masked & 128U) && !(action_masked & 32768U));
+    mod_phone_ui_set_panel(1);
+    assert(!panel_hold(0, right) && !panel_press(0, 0)); /* opener cannot change page */
+    action_masked = 0;
+    assert(!panel_press(PS5_IO_PAD_BTN_TRIANGLE, 0) && !panel_press(0, 0));
+    assert(!panel_press(PS5_IO_PAD_BTN_SQUARE, 0) && !panel_press(0, 0) && !action_masked);
+    assert(panel_press(0, PS5_INPUT_FRONTEND_DOWN) == DUTY_PANEL_DOWN);
+    assert((action_masked & 2560U) == 2560U);
+    for (int i = 0; i < 7; ++i) assert(!panel_press(0, PS5_INPUT_FRONTEND_DOWN));
+    assert(panel_press(0, PS5_INPUT_FRONTEND_DOWN) == DUTY_PANEL_DOWN);
+    assert(!panel_press(0, 0));
+    assert(panel_press(0, PS5_INPUT_FRONTEND_UP) == DUTY_PANEL_UP && !panel_press(0, 0));
+    assert((action_masked & 1280U) == 1280U);
+    assert(panel_press(0, PS5_INPUT_FRONTEND_LEFT) == DUTY_PANEL_LEFT && !panel_press(0, 0));
+    assert(panel_press(0, right) == DUTY_PANEL_RIGHT && !panel_press(0, 0));
+    assert(panel_press(accept, 0) == DUTY_PANEL_OK);
+    assert(!panel_hold(accept, 0) && !panel_press(0, 0));
+    assert(!panel_press(back, 0) && panel_press(0, 0) == DUTY_PANEL_BACK);
+    frame.player_on_duty = 1;
+    frame.player_wanted_level = 1; /* momentary game wanted state cannot drop an active officer */
+    assert(panel_press(PS5_IO_PAD_BTN_SQUARE, 0) == DUTY_PANEL_RADIO);
+    assert(!panel_hold(PS5_IO_PAD_BTN_SQUARE, 0) && !panel_press(0, 0));
+    assert(panel_press(PS5_IO_PAD_BTN_TRIANGLE, 0) == DUTY_PANEL_BACKUP);
+    assert((action_masked & (8192U|16384U)) == (8192U|16384U));
+    assert(!panel_hold(PS5_IO_PAD_BTN_TRIANGLE, 0) && !panel_press(0, 0));
+    assert(!panel_press(accept | back, 0) && !panel_press(back, 0) && !panel_press(0, 0));
+    assert(panel_hold(back, 0) == DUTY_PANEL_CLOSE);
+    mod_phone_ui_set_panel(0);
+    action_masked = 0;
+    assert(!panel_press(back, 0) && (action_masked & 64U));
+    assert(!panel_press(0, 0));
+    frame.player_wanted_level = 0;
+    in_vehicle = 1;
+    assert(!panel_press(gas, 0));
+    action_masked = 0;
+    assert(panel_hold(gas, 0xF1301666U) == DUTY_PANEL_MENU); /* gameplay fallback */
+    mod_phone_ui_set_panel(1);
+    assert(!panel_press(gas, 0));
+    assert(panel_press(gas, 0x4CF871D0U) == DUTY_PANEL_UP);
+    assert(!panel_press(gas, 0) && panel_press(gas | accept, 0) == DUTY_PANEL_OK);
+    assert(!(action_masked & 63U)); /* no throttle, brake or steering capture */
+    mod_phone_ui_set_panel(2);
+    assert(!panel_press(gas, 0)); /* holding a trigger before opening the terminal is safe */
+    assert(!panel_press(0, 0));
+    assert(panel_press(gas, 0)==DUTY_PANEL_CLOSE); /* throttle exits, with no input capture */
+    mod_phone_ui_set_panel(0);
+    assert(!panel_press(0, 0));
+    assert(panel_hold(0,right)==DUTY_PANEL_MENU);
+    mod_phone_ui_set_panel(2);
+    assert(!panel_press(0,0));
+    assert(panel_press(PS5_IO_PAD_BTN_L2,0)==DUTY_PANEL_CLOSE);
+    mod_phone_ui_set_panel(0);
+    assert(!panel_press(0,0));
+    assert(panel_hold(0,right)==DUTY_PANEL_MENU);
+    mod_phone_ui_set_panel(1);
+    assert(!panel_press(0,0));
+    assert(panel_press(0, 0xD82E0BD2U) == DUTY_PANEL_CLOSE); /* pause */
+    mod_phone_ui_set_panel(0);
+    in_vehicle = 0;
+    assert(!panel_press(0, 0));
+
+    /* With the standalone callback, navigation works without any active
+     * front-end controls. The left stick is never a menu input. */
+    assert(press(PAD_BTN_RIGHT) == PAD_BTN_RIGHT && !panel_press(0, 0));
+    assert(!press(0) && !panel_press(0, 0));
+    for (int i = 0; i <= 10; ++i) {
+        assert(press(PAD_BTN_RIGHT) == (i < 4 ? PAD_BTN_RIGHT : 0));
+        assert(panel_press(0, 0) == (i == 10 ? DUTY_PANEL_MENU : DUTY_PANEL_NONE));
+    }
+    mod_phone_ui_set_panel(1);
+    assert(!press(0) && !panel_press(0, 0));
+    uint8_t stick[16] = { [4]=255, [5]=128, [6]=128, [7]=128 };
+    assert(!peo_on_pad_read_state(0, stick) && stick[4] == 255 && !panel_press(0, 0));
+    assert(press(PAD_BTN_L1 | PAD_BTN_R2) == (PAD_BTN_L1 | PAD_BTN_R2) && !panel_press(0, 0));
+    assert(!press(0) && !panel_press(0, 0));
+    assert(!press(PAD_BTN_DOWN) && panel_press(0, 0) == DUTY_PANEL_DOWN);
+    assert(!press(0) && !panel_press(0, 0));
+    assert(!press(PAD_BTN_TRIANGLE) && panel_press(0, 0) == DUTY_PANEL_BACKUP);
+    assert(!press(0) && !panel_press(0, 0));
+    /* If the script stops sampling, the callback relinquishes every key
+     * without waiting for a second command or a valid player snapshot. */
+    frame.now_ms += 100U;
+    assert(press(PAD_BTN_CROSS) == PAD_BTN_CROSS && !press(0));
+    assert(!panel_press(0, 0));
+    /* Press and release between 50ms snapshots. Keep the command, not the key. */
+    assert(!press(PAD_BTN_CROSS));
+    action_masked = 0;
+    mod_phone_ui_panel_frame(&frame, frame.now_ms + 15);
+    assert((action_masked & (4096U|65536U)) == (4096U|65536U));
+    assert(!press(0));
+    mod_phone_ui_panel_frame(&frame, frame.now_ms + 30);
+    assert(panel_press(0, 0) == DUTY_PANEL_OK);
+    assert(!press(PAD_BTN_CROSS));
+    mod_phone_ui_panel_frame(&frame, frame.now_ms + 15);
+    phone = 1; phone_state = PEO_PHONE_APP;
+    assert(panel_press(0, 0) == DUTY_PANEL_CLOSE); /* cancel stale confirmation */
+    assert(press(PAD_BTN_CROSS) == PAD_BTN_CROSS && !press(0));
+    mod_phone_ui_set_panel(0);
+    phone = 0; phone_state = -1;
+    assert(!panel_hold(0, right) && !panel_press(0, 0));
+    assert(panel_hold(0, 0xB73BCA77U) == DUTY_PANEL_MENU);
+    mod_phone_ui_set_panel(1);
+    primary_slot = 2;
+    assert(panel_press(accept, 0) == DUTY_PANEL_CLOSE);
+    mod_phone_ui_set_panel(0);
+    assert(!panel_press(0, 0));
+    assert(panel_hold(0, right) == DUTY_PANEL_MENU);
+    mod_phone_ui_set_panel(1);
+    frame.mission_suspended = 1;
+    assert(panel_press(0, 0) == DUTY_PANEL_CLOSE);
+    mod_phone_ui_set_panel(0);
+    unsigned reads = primary_reads;
+    mod_phone_ui_panel_frame(&frame, frame.now_ms + 15);
+    assert(primary_reads == reads);
+    frame.mission_suspended = frame.player_on_duty = 0;
+    page.cfg.vcpd_phone_app_enabled = 1;
+    primary_slot = saved_slot;
+    assert(!panel_press(0, 0));
+    puts("PASS physical and native duty menu, radio, backup, repeats, masks and cancellation");
+}
+
 static void test_fruitbasket(void) {
     /* A stale desktop snapshot must not trap navigation after changing UI ownership. */
     HomeGridInfo grid = {.found=1, .home_visible=1, .tile_count=8, .cols=4, .slot1_idx=8, .focus_idx=5};
@@ -1485,6 +1697,8 @@ int main(void) {
     test_standalone_direct_vcpd();
     test_fruitbasket();
     test_vcpd_shortcut();
+    test_duty_shortcuts();
+    test_duty_panel();
     test_waink_scanner();
     test_stable_selection();
     test_calls();

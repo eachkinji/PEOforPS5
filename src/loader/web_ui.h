@@ -21,6 +21,9 @@ typedef struct PeoWebContext {
     int                command_busy;
     uint32_t           last_phone_tick;
     unsigned           phone_stale_samples;
+    PeoRadioBatch      radio;
+    uint32_t           hud_ticket;
+    unsigned           hud_age;
 } PeoWebContext;
 
 int  peo_web_valid_bind(const char *address);
@@ -31,3 +34,5 @@ void peo_web_stop(void);
 /* Local clients use the existing single-command queue even when HTTP is disabled. */
 int peo_phone_submit(int field, int value, void *opaque);
 int peo_phone_snapshot(PeoPhoneState *state, void *opaque);
+uint32_t peo_hud_request(PeoWebContext *ctx);
+int peo_hud_publish(PeoWebContext *ctx, const PeoHudUpdate *update);

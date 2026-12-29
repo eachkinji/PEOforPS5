@@ -20,7 +20,7 @@ jobs:
       - name: 安装 Clang 18、LLD 18 与构建依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y bash clang-18 lld-18 llvm-18 make python3 python3-pil python3-numpy wget unzip
+          sudo apt-get install -y bash clang-18 lld-18 llvm-18 make python3 python3-pil python3-numpy python3-pyelftools wget unzip
 
       - name: 检出 FruitBasket v0.3.7 SDK
         uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
           sudo unzip -q -d /opt ps5-payload-sdk.zip
           ls -la /opt/ps5-payload-sdk/bin
 
-      - name: 构建带四款手机应用的 PEO 并运行离线测试
+      - name: 构建带五款手机应用的 PEO 并运行离线测试
         run: |
           export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
           export FRUITBASKET_DIR="$PWD/build/FruitBasket"

@@ -6,12 +6,54 @@
 #include "entry.c"
 
 static PeoControlPage page;
+static int duty_agency, duty_uniform;
+static int panel_open, panel_visible = 1;
+static DutyDisplay panel_draw;
+/* No patrol car in the mailbox fixture. Live vehicle reads are covered in radar/. */
+int peo_ent_exists(PeoEntityRef ref) { return peo_ref_valid(ref); }
+int peo_ent_has_los(PeoEntityRef a, PeoEntityRef b) { return 0; }
+int peo_veh_is_police_ptr(void *veh,PeoEntityRef r) { return 0; }
+int peo_ped_is_shooting(PeoEntityRef r) { return 0; }
+int peo_ped_snapshot_current(const PeoPedSnap *p) { return 0; }
+uint32_t peo_active_speech_context(PeoEntityRef ped) { (void)ped; return 0; }
+PeoRadioTuning peo_car_radio(PeoEntityRef player) { (void)player; return (PeoRadioTuning){0}; }
+int peo_ped_is_in_any_vehicle(PeoEntityRef r) { return 0; }
+PeoEntityRef peo_ped_get_vehicle(PeoEntityRef r) { return (PeoEntityRef){0}; }
+PeoEntityRef peo_veh_ped_in_seat(PeoEntityRef r,int seat) { return (PeoEntityRef){0}; }
+PeoVec3 peo_ent_coords(PeoEntityRef r) { return (PeoVec3){0}; }
+float peo_ent_speed(PeoEntityRef r) { return 0.f; }
+float peo_ent_heading(PeoEntityRef r) { return 0.f; }
+uint32_t peo_entity_slot(void *p) { return 0; }
+void *peo_resolve_entity_ref(const PeoEntityRef *ref) { return NULL; }
+float peo_sqrtf(float x) { return __builtin_sqrtf(x); }
+uint32_t duty_evidence_plate_view(PeoEntityRef car,int *checked,int *stolen,int *expired) {
+    *checked=*stolen=*expired=0;
+    return 0;
+}
+void duty_fleet_plan(const PeoFrameCtx *ctx,int car) {}
+int mod_duty_document(const PeoFrameCtx *ctx,int token,DutyDocumentView *out) { return 0; }
+int mod_duty_backup(PeoFrameCtx *ctx, int kind, int token) { return 1; }
+int mod_duty_backup_status(const PeoFrameCtx *ctx, int kind) { return DUTY_BACKUP_READY; }
+int mod_phone_ui_take_panel(void) { return 0; }
+void mod_phone_ui_panel_frame(const PeoFrameCtx *ctx, uint32_t now_ms) {}
+void mod_phone_ui_set_panel(int open) { panel_open = open; }
+void mod_hud_gfx_panel(const DutyDisplay *view) { panel_draw = view ? *view : (DutyDisplay){0}; }
+int mod_hud_gfx_panel_visible(void) { return panel_visible; }
+int peo_world_clock(PeoWorldClock *out) { *out=(PeoWorldClock){2026,1,1,17,28,0}; return 1; }
+void *peo_memset(void *p, int v, size_t n) { return memset(p,v,n); }
+int peo_snprintf(char *buf, size_t n, const char *fmt, ...) {
+    va_list a; va_start(a,fmt); int size=vsnprintf(buf,n,fmt,a); va_end(a); return size;
+}
 void mod_duty_update(PeoFrameCtx *ctx) { ctx->player_on_duty = 0; }
-void mod_duty_reset(void) {}
+void mod_duty_reset(const PeoFrameCtx *ctx) {}
 void mod_duty_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) {
     out->value[PH_DUTY_ACTIVE] = ctx->player_on_duty;
+    out->value[PH_DUTY_AGENCY] = duty_agency;
+    out->value[PH_DUTY_UNIFORM] = duty_uniform;
 }
 int mod_duty_command(PeoFrameCtx *ctx, int field, int value) {
+    if (!ctx->player_on_duty && field == PH_DUTY_AGENCY) { duty_agency = value; return 1; }
+    if (!ctx->player_on_duty && field == PH_DUTY_UNIFORM) { duty_uniform = value; return 1; }
     if (field != PH_DUTY_SET || ctx->player_on_duty == (value & 1)) return 0;
     ctx->player_on_duty = (uint8_t)(value & 1);
     return 1;
@@ -49,8 +91,6 @@ void mod_gang_hit_cancel_all(const PeoFrameCtx *ctx) { gang_active = 0; ++cancel
 void mod_arrest_invalidate_snapshot(void) { ++invalidations; }
 void mod_phone_ui_shutdown(void) { /* GFx ack intentionally delayed. */ }
 void mod_callvcpd_set_scanner_override(uint8_t mode) { ++calls; scanner = mode; }
-int mod_arrest_spawn_test(const PeoFrameCtx *ctx) { ++calls; return 1; }
-int mod_pursuit_spawn_test(const PeoFrameCtx *ctx) { ++calls; return 1; }
 static int app_handsets;
 void mod_interact_app_handset(const PeoFrameCtx *ctx) { assert(in_call); ++app_handsets; }
 int mod_interact_begin_vcpd_call(const PeoFrameCtx *ctx, uint8_t stars, uint16_t crime, uint8_t mode) {
@@ -111,8 +151,31 @@ void mod_phone_ui_suspend(void) {}
 void mod_phone_ui_script_tick(const PeoFrameCtx *ctx) {}
 void mod_interact_invalidate(void) {}
 void mod_hud_gfx_init(void) {}
+static unsigned caption_updates, caption_serial;
+void mod_hud_radio_update(const PeoRadioFrame *frame) {
+    ++caption_updates;
+    caption_serial=frame ? frame->serial : 0;
+}
+void mod_hud_radio_intel(const PeoRadioFrame *f, uint32_t ms) { (void)f; (void)ms; }
+void mod_hud_radio_pause(void) {}
+void mod_hud_radio_case(const PeoRadioCase *s, uint32_t ms) { (void)s; (void)ms; }
+int peo_law_duty_case(const PeoPedSnap *p, PeoDutyCase *out) { (void)p; (void)out; return 0; }
+uint32_t crime_group_radio(const PeoPedSnap *p, uint8_t *faction) { *faction=0; return 0; }
+uint8_t callout_scene_radio(const PeoPedSnap *p, uint8_t *faction, uint8_t *attending) {
+    *faction=*attending=0;
+    return 0;
+}
+int mod_duty_radio_subject(const PeoPedSnap *p, const PeoDutyCase *c) { return 0; }
+const PeoCalloutInfo *mod_callouts_actor(PeoEntityRef ref, uint32_t slot) {
+    static const PeoCalloutInfo none;
+    return &none;
+}
+int mod_npc_crime_external(const PeoFrameCtx *ctx, int i, uint8_t *stars, uint8_t *visible) { return 0; }
+int32_t patrol_progress_native_case(const PeoFrameCtx *ctx, const PeoPedSnap *p) { (void)ctx; (void)p; return -1; }
 void mod_hud_gfx_invalidate(void) {}
 void mod_hud_gfx_shutdown(void) {}
+void dispatch_radio_report(const PeoFrameCtx *ctx, int from_vcpd) {}
+void mod_hud_gfx_set_duty(const PeoPhoneState *phone) {}
 void mod_hud_gfx_draw_frame(uint32_t now_ms) {
     assert(page.tel.script_stage == PEO_STAGE_HUD);
     if (watching) assert(pose_ms == now_ms);
@@ -150,11 +213,16 @@ MOCK_MODULE(mod_callvcpd)
 MOCK_MODULE(mod_gang_hit)
 MOCK_MODULE(mod_interact_call)
 MOCK_MODULE(mod_npc_crime)
-void mod_ambient_crime_reset(void) {}
-void mod_ambient_crime_tick(const PeoFrameCtx *ctx) {
-    assert(page.tel.script_stage == PEO_STAGE_AMBIENT);
+void mod_callouts_reset(const PeoFrameCtx *ctx) {}
+static int radio_test_hold;
+int duty_board_held(void) { return radio_test_hold; }
+int duty_board_hold(const PeoFrameCtx *ctx, int busy) { radio_test_hold = busy; return 1; }
+int duty_board_request(const PeoFrameCtx *ctx) { radio_test_hold = 0; return 1; }
+int duty_board_declined(int token) { return 0; }
+void mod_callouts_tick(const PeoFrameCtx *ctx) {
+    assert(page.tel.script_stage == PEO_STAGE_CALLOUTS);
 }
-int mod_ambient_crime_status(void) { return PEO_RANDOM_WAIT; }
+void mod_callouts_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) { out->value[PH_CALLOUT_MASK] = page.cfg.callout_mask; }
 MOCK_MODULE(mod_police_ai)
 MOCK_MODULE(mod_pursuit)
 void pursuit_intercept_reset(void) {}
@@ -289,14 +357,21 @@ static void test_phone(void) {
     assert(!v[PH_SUSPENDED] && v[PH_STARS] == 2 && v[PH_CRIME] == 117 && !v[PH_AI]);
     assert(!phone(-1, 1) && !phone(PH_COUNT, 0));
     for (int i = PH_VCPD_ENABLED; i < PH_COUNT; ++i)
-        if (i != PH_RANDOM_MODE && i != PH_FPV_START && i != PH_BODYCAM_START) assert(!phone(i, 0));
-    assert(!phone(PH_RANDOM_MODE, -1) && !phone(PH_RANDOM_MODE, 3));
-    assert(phone(PH_RANDOM_MODE, 2) && v[PH_RANDOM_MODE] == 2 && v[PH_RANDOM_STATUS] == PEO_RANDOM_WAIT);
-    assert(phone(PH_RANDOM_MODE, 0) && !v[PH_RANDOM_MODE] && !v[PH_RANDOM_STATUS]);
+        if (i != PH_CALLOUT_MASK && i != PH_FPV_START && i != PH_BODYCAM_START &&
+            i != PH_DUTY_AGENCY && i != PH_DUTY_UNIFORM) assert(!phone(i, 0));
+    assert(phone(PH_DUTY_AGENCY, 2) && phone(PH_DUTY_UNIFORM, 1));
+    assert(v[PH_DUTY_AGENCY] == 2 && v[PH_DUTY_UNIFORM] == 1);
+    assert(!phone(PH_DUTY_AGENCY, -1) && !phone(PH_DUTY_UNIFORM, 3) && !phone(PH_DUTY_DRESS, 1));
+    assert(!phone(PH_CALLOUT_MASK, -1) && !phone(PH_CALLOUT_MASK, 16));
+    assert(phone(PH_CALLOUT_MASK, 2) && v[PH_CALLOUT_MASK] == 2);
+    assert(phone(PH_CALLOUT_MASK, 0) && !v[PH_CALLOUT_MASK]);
     page.expired_phone_seq = page.cmd_seq + 1U;
     assert(!phone(PH_DUTY_SET, 3) && !g_frame.player_on_duty);
     assert(phone(PH_DUTY_SET, 3) && g_frame.player_on_duty && v[PH_DUTY_ACTIVE]);
+    assert(!phone(PH_DUTY_AGENCY, 0) && !phone(PH_DUTY_UNIFORM, 0));
+    assert(v[PH_DUTY_AGENCY] == 2 && v[PH_DUTY_UNIFORM] == 1);
     assert(phone(PH_DUTY_SET, 4) && !g_frame.player_on_duty && !v[PH_DUTY_ACTIVE]);
+    assert(phone(PH_DUTY_AGENCY, 0) && phone(PH_DUTY_UNIFORM, 0));
     unsigned before = calls, old_cancel = canceled;
     page.expired_phone_seq = page.cmd_seq + 1U;
     assert(!phone(PH_CALL, 0) && calls == before);
@@ -331,13 +406,13 @@ static void test_phone(void) {
         int field = changes[i][0], value = changes[i][1];
         assert(phone(field, value) && v[field] == value);
     }
-    assert(!phone(PH_TEST_ARREST, 0) && !phone(PH_TEST_PURSUIT, 0));
+    assert(!phone(PH_RETIRED_ARREST, 0) && !phone(PH_RETIRED_PURSUIT, 0));
     assert(!phone(PH_PHOTO_POLICE, 1) && !phone(PH_PHOTO_GANG, 2));
     page.threat_hooks_ready = 0;
     assert(!phone(PH_ARREST, 1) && !page.cfg.arrest_enabled);
     page.threat_hooks_ready = 1;
-    assert(phone(PH_ARREST, 1) && phone(PH_TEST_ARREST, 0));
-    assert(phone(PH_PURSUIT, 1) && phone(PH_TEST_PURSUIT, 0));
+    assert(phone(PH_ARREST, 1) && !phone(PH_RETIRED_ARREST, 0));
+    assert(phone(PH_PURSUIT, 1) && !phone(PH_RETIRED_PURSUIT, 0));
     assert(phone(PH_GANG_ENABLED, 1));
     assert(phone(PH_FAKE, 1));
     assert(!phone(PH_CALL, 0)); /* call rejected */
@@ -407,20 +482,71 @@ static void test_phone(void) {
     puts("PASS FruitBasket settings, retired photo rejection, call results, telemetry, duplicate, malformed and suspended requests");
 }
 
+static void changing_dispatch(void) {
+    PeoFrameCtx ctx={.player_valid=1,.player_on_duty=1,.player_ref={1,1},.now_ms=1000};
+    int32_t *v=page.tel.phone.value;
+    v[PH_DUTY_ACTIVE]=1;
+    v[PH_DUTY_COUNT]=2;
+    v[PH_DUTY_AT(0,DUTY_TOKEN)]=27;
+    v[PH_DUTY_AT(1,DUTY_TOKEN)]=28;
+    v[PH_DUTY_AT(0,DUTY_STATE)]=v[PH_DUTY_AT(1,DUTY_STATE)]=DUTY_VISIBLE;
+    dp.owner=ctx.player_ref;
+    dp_publish(&ctx,v);
+    dp_go(DP_CASES);
+    dp_publish(&ctx,v);
+    assert(panel_open && panel_draw.index==0 && dp.action[0].token==27);
+    v[PH_DUTY_OFFER]=28;
+    v[PH_DUTY_SECONDS]=15;
+    v[PH_DUTY_AT(0,DUTY_TOKEN)]=28;
+    v[PH_DUTY_AT(1,DUTY_TOKEN)]=27;
+    dp_publish(&ctx,v);
+    assert(panel_draw.index==3 && dp.action[3].token==27 && !dp.selection_lost);
+    v[PH_DUTY_COUNT]=1;
+    dp_publish(&ctx,v);
+    assert(dp.selection_lost);
+    dp_input(&page,&ctx,DUTY_PANEL_OK);
+    assert(panel_draw.open==DP_CASES && !v[PH_DUTY_SELECTED]);
+    dp_input(&page,&ctx,DUTY_PANEL_UP);
+    assert(!dp.selection_lost);
+    dp_input(&page,&ctx,DUTY_PANEL_CLOSE);
+    dp_input(&page,&ctx,DUTY_PANEL_RADIO);
+    assert(!panel_open);
+    dp_input(&page,&ctx,DUTY_PANEL_MENU);
+    assert(panel_draw.open==DP_CASES && dp.action[0].token==28);
+    dp_input(&page,&ctx,DUTY_PANEL_RADIO);
+    assert(dp.action[0].arg==PH_DUTY_ACCEPT && dp.action[0].token==28);
+    v[PH_DUTY_OFFER]=29;
+    dp_publish(&ctx,v);
+    dp_input(&page,&ctx,DUTY_PANEL_OK);
+    assert(dp.selection_lost && panel_draw.open==DP_RADIO);
+    panel_visible=0;
+    dp_input(&page,&ctx,DUTY_PANEL_NONE);
+    ctx.now_ms+=3100U;
+    dp_input(&page,&ctx,DUTY_PANEL_NONE);
+    assert(!panel_open);
+    panel_visible=1;
+    dp_reset();
+    page.tel.phone=(PeoPhoneState){0};
+    puts("PASS pending offer inserted, actor reordered, withdrawn case, changed token and invisible panel timeout");
+}
+
 int main(void) {
     peo_ctrl_page_va = (uintptr_t)&page;
     peo_config_set_defaults(&page.cfg);
     watching = g_frame.player_valid = 1;
+    changing_dispatch();
     tick_camera_and_hud(&page, 100, 1);
     assert(overlay_ms == 100);
+    page.hud.captions=(PeoRadioFrame){.serial=1,.channels=4,.police_count=1,.police={"Test"}};
+    page.captions_end=1;
     tick_camera_and_hud(&page, 116, 0);
-    assert(overlay_ms == 116);
+    assert(overlay_ms == 116 && caption_updates==1 && caption_serial==1);
     watching = 0;
     tick_camera_and_hud(&page, 133, 0);
-    assert(overlay_ms == 133 && pose_ms == 116);
+    assert(overlay_ms == 133 && pose_ms == 116 && caption_updates==1);
     g_frame.player_valid = 0;
     tick_camera_and_hud(&page, 150, 1);
-    assert(overlay_ms == 133 && pose_ms == 150);
+    assert(overlay_ms == 133 && pose_ms == 150 && caption_updates==2 && caption_serial==0);
     puts("PASS same-frame officer view and HUD, fast path, invalid player");
     test_audio_recovery();
     test_startup_trace();
@@ -430,8 +556,8 @@ int main(void) {
     g_frame.mission_suspended = 1;
     assert(!send_cmd(PEO_CMD_CALL_VCPD, 3, 0));
     assert(!send_cmd(PEO_CMD_GANG_CALL, 0, 0));
-    assert(!send_cmd(PEO_CMD_SPAWN_TEST_PUR, 0, 0));
-    assert(!send_cmd(PEO_CMD_SPAWN_TEST_ARR, 0, 0));
+    assert(!send_cmd(5, 0, 0));
+    assert(!send_cmd(4, 0, 0));
     assert(!calls && send_cmd(PEO_CMD_CANCEL_VCPD, 0, 0));
     assert(canceled == 2);
     gang_active = 1;

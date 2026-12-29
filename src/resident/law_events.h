@@ -5,13 +5,18 @@
 /* 每名嫌犯独立计时。只限制案件位置写回和地图移圈，目击仍逐帧记录。 */
 #define LAW_POSITION_UPDATE_MS 500U
 
+/* crime_catalog.h #055, #066. Never infer either offence from a dispatch ID. */
+#define PEO_CRIME_THEFT_VEHICLE     0x43A9ECA1U
+#define PEO_CRIME_DANGEROUS_DRIVING 0xAC89C840U
+
 /* 原生上报和请求派警是两步。两者都没有警力到场的同步回执。 */
 typedef enum PeoLawResult {
     PEO_LAW_REJECTED,
     PEO_LAW_SUBMITTED,
     PEO_LAW_DISPATCH_REQUESTED,
     PEO_LAW_DISPATCH_QUEUED,
-    PEO_LAW_NATIVE_HANDOFF   /* 已提交，调度由原生负责或对应 LAW 案已启用 */
+    PEO_LAW_NATIVE_HANDOFF,  /* 已提交，调度由原生负责或对应 LAW 案已启用 */
+    PEO_LAW_RETRY_PREPARE    /* 未受理。原证据保留到原有时限，重新核对后再试。 */
 } PeoLawResult;
 
 static inline int peo_law_same_target(PeoEntityRef ref, void *ped, uint32_t slot) {
@@ -32,6 +37,7 @@ void peo_law_update_player_shield(const PeoFrameCtx *ctx);
 void peo_law_release_player_shield(const PeoFrameCtx *ctx);
 PeoLawResult peo_law_submit_officer(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                                     uint32_t crime, int stars, int nonlethal);
+PeoLawResult peo_law_submit_exchange(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos, int stars);
 PeoLawResult peo_law_submit(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                             uint32_t crime, int stars, int nonlethal);
 PeoLawResult peo_law_submit_accomplice(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
@@ -71,7 +77,7 @@ int peo_law_response(const PeoPedSnap *p, PeoLawResponse *out);
 /* 手机只读视图。保留拘捕中的原案，禁止读取未被目击的实时位置。 */
 typedef struct PeoDutyCase {
     PeoVec3 last_seen;
-    uint32_t reported_ms, incident, crime, dispatch_ms;
+    uint32_t reported_ms, incident, crime, dispatch_ms, last_sight_ms;
     uint8_t stars, visible, custody, dispatched, initial_only;
 } PeoDutyCase;
 int peo_law_duty_case(const PeoPedSnap *p, PeoDutyCase *out);
@@ -88,6 +94,7 @@ int  peo_law_case_closed(PeoEntityRef ref, uint32_t incident);
 typedef enum PeoPoliceSight {
     PEO_SIGHT_NONE, PEO_SIGHT_NATIVE, PEO_SIGHT_NEAR, PEO_SIGHT_DIRECT, PEO_SIGHT_PLAYER
 } PeoPoliceSight;
+int peo_law_position_witnessed(const PeoFrameCtx *ctx, const PeoPedSnap *p, PeoPoliceSight sight);
 PeoPoliceSight peo_law_sight_source(const PeoFrameCtx *ctx, const PeoPedSnap *p);
 int  peo_law_police_sight(const PeoFrameCtx *ctx, PeoEntityRef ref, uint32_t incident);
 int  peo_law_searching(PeoEntityRef ref, uint32_t incident);

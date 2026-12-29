@@ -1,4 +1,9 @@
 static void test_case_assignment(void) {
+    reset();
+    frame.duty_buddy = REF(COP);
+    tick(0);
+    assert(!mod_arrest_active_count() && !m.holsters && !m.approaches);
+
     /* Another response can be en route before a native incident or fight appears. */
     reset();
     frame.active_incidents = 2;
@@ -162,7 +167,7 @@ static void test_patrol_pickup(void) {
 }
 
 static void test_patrol_exclusions(void) {
-    for (int scenario = 0; scenario < 15; ++scenario) {
+    for (int scenario = 0; scenario < 18; ++scenario) {
         await_backup(); add_patrol(1, 123, 60.f);
         switch (scenario) {
             case 0: frame.peds[2].incident_id = 222; break;
@@ -180,6 +185,9 @@ static void test_patrol_exclusions(void) {
             case 12: frame.peds[2].incident_id = 0; m.pos[CAR].x = 9.f; frame.active_incidents = 2; break;
             case 13: m.assigned_to[PATROL] = REF(OTHER); break;
             case 14: m.assigned_to[MATE] = REF(OTHER); break;
+            case 15: frame.duty_buddy = REF(PATROL); break;
+            case 16: frame.duty_buddy = REF(MATE); break;
+            case 17: frame.duty_car = REF(CAR); break;
         }
         tick(9000);
         assert(!m.enters && !m.halts && !m.routes && !m.keeps[PATROL] && !m.guards[MATE]);

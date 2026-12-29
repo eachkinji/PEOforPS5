@@ -36,7 +36,9 @@ def compile_set(out, srcs, flags):
         obj = out / (Path(src).stem + ".o")
         if obj in objects:
             raise ValueError(f"object name collision: {obj}")
-        run(zig, "clang", "-O2", "-Wall", "-Wno-unused-parameter", *flags, "-c", src, "-o", obj)
+        cxx = (re.search(r"^RADIO_CXXFLAGS\s*:=\s*([^\n]+)", MAKE, re.M)[1].split()
+               if Path(src).suffix == ".cpp" else [])
+        run(zig, "clang", "-O2", "-Wall", "-Wno-unused-parameter", *flags, *cxx, "-c", src, "-o", obj)
         objects.append(obj)
     return objects
 
@@ -69,7 +71,7 @@ def build_peo():
         *objs, "-o", resident)
     run(sys.executable, "tools/embed_elf.py", resident, BUILD / "peo_resident_embed.h")
     output = BUILD / f"PEO_PS5_{VERSION}.elf"
-    ps5_elf(output, sources("LOADER"),
+    ps5_elf(output, sources("LOADER") + sources("RADIO_CXX"),
             [*common, "-Isrc/loader", "-Ibuild"], ["-lpthread", "-lkernel_sys"])
     run(sys.executable, "tools/package_phone.py")
 

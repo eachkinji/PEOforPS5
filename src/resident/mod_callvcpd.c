@@ -363,6 +363,10 @@ int mod_callvcpd_dispatch_crime(const PeoFrameCtx *ctx, int stars, int dispatch_
     ctrl->tel.selected_vcpd_stars = g_selected_stars;
 
     if (dispatch_mode == 0) {
+        if (ctx->player_on_duty) {
+            peo_hud_show_text(peo_language_chinese() ? "执勤期间不能通缉自己" : "Sign off before reporting yourself");
+            return 0;
+        }
         uint32_t player_slot = peo_entity_slot(ctx->player_ptr);
         void *c = peo_get_c4a(player_slot);
         if (ctx->player_wanted_level || peo_player_get_wanted(ctx->player_ref) ||

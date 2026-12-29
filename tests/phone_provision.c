@@ -13,7 +13,9 @@ int main(void) {
         case PEO_INSTALL_UPDATED: state = "updated"; break;
         case PEO_INSTALL_NEWER: state = "newer"; break;
         case PEO_INSTALL_CONFLICT: state = "conflict"; break;
-        default: return 1;
+        default:
+            fprintf(stderr, "Provisioning failed for %s (result %d)\n", app->slug, (int)result);
+            return 1;
         }
         printf("%s %s\n", app->slug, state);
     }

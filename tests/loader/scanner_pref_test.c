@@ -169,11 +169,12 @@ static void test_script_sample(void) {
         sample_prefix(&s, &t);
         sample_prefix(&s, &t);
         assert(s.stage == stage && s.observations == 2);
-        if (stage == PEO_STAGE_INTERCEPT || stage == PEO_STAGE_FPV || stage == PEO_STAGE_BODYCAM) assert(!s.actor && !s.other);
+        if (stage == PEO_STAGE_INTERCEPT || stage == PEO_STAGE_FPV || stage == PEO_STAGE_BODYCAM || stage == PEO_STAGE_DUTY) assert(!s.actor && !s.other);
         else assert(s.actor == 0xABCD0019U && s.other == 0x12340032U);
     }
     assert(!strcmp(peo_stage_name(PEO_STAGE_FPV), "fpv"));
     assert(!strcmp(peo_stage_name(PEO_STAGE_BODYCAM), "bodycam"));
+    assert(!strcmp(peo_stage_name(PEO_STAGE_DUTY), "duty"));
     t.script_stage = PEO_STAGE_WITNESS_FACING;
     sample_prefix(&s, &t);
     t.sample_actor ^= 0x10000U;

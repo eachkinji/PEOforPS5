@@ -314,7 +314,7 @@ static void test_case_dispatch_queue(void) {
         tick(200);
         tick(400);
         assert(reports == 1 && dispatches[2] == !replaced);
-        assert(!warnings && created - removed == 1 && !g_blips[0].spotted);
+        assert(!warnings && created - removed == !replaced && !g_blips[0].spotted);
     }
     puts("PASS late LAW id with no coordinate dispatch, stale subject or replacement case");
 }
@@ -328,8 +328,7 @@ static void test_observed_only_marker(void) {
         wanted(2, 2, 70);
         PeoPedSnap *cop = add(3, 14, 1);
         tick(0);
-        assert(created == 1 && styles[1] == PEO_BLIP_STYLE_RADIUS &&
-               modifiers[1] == PEO_BLIP_MOD_BLUE && !warnings); /* facing away */
+        assert(!created && !warnings); /* An officer looking away cannot supply a position. */
         mock_heading = 3.14159265f;
         tick(100);
         assert(created == 1 && !removed && blip_pos.y == 2 && g_blips[0].spotted);
@@ -358,7 +357,7 @@ static void test_observed_only_marker(void) {
         wanted(2, 0, PEO_INCIDENT_NONE);
         tick(10);
         assert(removed == created);
-        for (unsigned k = 0; k < PEO_HUD_WANTED_ROWS; ++k) assert(!stars_shown[k]);
+        assert(!crime_search_tracks(entities[2].p->slot));
     }
     puts("PASS blue core ring freezes through sight loss, rejects stale native visibility and resumes in place");
 }
@@ -539,9 +538,11 @@ static void test_report_handoffs(void) {
 }
 
 static void test_report_capacity_and_notice(void) {
-    for (int cap = 1; cap <= 9; cap += 8) {
+    for (int mode = 0; mode < 3; ++mode) {
         reset();
-        page.cfg.crime_max_tracked = (uint8_t)cap;
+        assert(page.cfg.crime_max_tracked == 16);
+        int cap = mode==0 ? 1 : 9;
+        if (mode<2) page.cfg.crime_max_tracked = (uint8_t)cap;
         for (int i = 2; i <= 10; ++i) {
             if (i != 2) add(i, (float)i, 0);
             entities[i].crew = entities[i].shooting = 1;

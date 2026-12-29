@@ -1,5 +1,7 @@
 /* 模块 2：警察直击、袭警、现场接敌。 */
 #include "mod_police_ai.h"
+#include "mod_duty.h"
+#include "duty_evidence.h"
 #include "police_assignment.h"
 #include "law_events.h"
 #include "mod_callvcpd.h"
@@ -13,6 +15,7 @@
 #define AI_HIT_SAMPLE_MS 350U
 #define AI_BLIND_MS 650U
 #define AI_DRAW_MS 500U
+#define AI_EXCHANGE_MS 750U
 #define PATROL_MOVE_MS 2000U
 #define PATROL_ROUTE_MS 6500U
 #define PATROL_SAMPLE_MS 600U
@@ -60,6 +63,17 @@ typedef struct PlayerHitSample {
     uint32_t sampled_ms;
     uint8_t damaged;
 } PlayerHitSample;
+
+/* 一条只记同一对人当中的一方实弹开火，收到另一方的射击才构成交火。
+ * 只比较身份，跨帧不解引用角色地址。 */
+typedef struct FireSample {
+    PeoEntityRef actor, cop;
+    const void *actor_ptr, *cop_ptr;
+    PeoVec3 scene;
+    uint32_t actor_slot, cop_slot, ms;
+    uint8_t from_cop;
+} FireSample;
+static FireSample g_fire[CRIME_REPORT_CAPACITY];
 
 static AiThreat g_threats[AI_MAX_THREATS];
 static AiEngagedCop *const g_engaged = g_police_roster.engaged;
@@ -110,6 +124,7 @@ void mod_police_ai_init(void) {
     peo_memset(g_native_approach, 0, sizeof(g_native_approach));
     peo_memset(g_history, 0, sizeof(g_history));
     peo_memset(g_player_hits, 0, sizeof(g_player_hits));
+    peo_memset(g_fire, 0, sizeof(g_fire));
     peo_memset(g_sight_log, 0, sizeof(g_sight_log));
     peo_memset(g_carry_log, 0, sizeof(g_carry_log));
     g_carry_count = 0;
@@ -279,7 +294,7 @@ static int collect_cops(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
         CopObservation *o = &g_cops[count++];
         *o = (CopObservation){.cop = c, .history = cop_history(c->ref, ctx->now_ms, 0)};
         /* 任务已由其他模块接管的警员仍可目击、报案。 */
-        o->observer_only = !peo_task_can_issue(c->ref);
+        o->observer_only = peo_ref_equal(c->ref, ctx->duty_buddy) || !peo_task_can_issue(c->ref);
         /* 撤掉警戒后原生交战可能仍在继续。配对只用于判别起因，不保留追击名额。 */
         CopHistory *h = o->history;
         if (h && h->under_fire && ctx->now_ms - h->first_shot_ms < AI_DRAW_MS)
@@ -302,7 +317,8 @@ static int add_observers(const PeoFrameCtx *ctx, int count) {
     for (int i = 0; i < ctx->witness_cop_count && count < PEO_MAX_SCANNED_PEDS; ++i) {
         const PeoPedSnap *cop = &ctx->witness_cops[i];
         if (!crime_evidence_officer(ctx, cop)) continue;
-        g_cops[count++] = (CopObservation){.cop = cop, .observer_only = 1};
+        g_cops[count++] = (CopObservation){.cop = cop, .observer_only = 1,
+            .shooting = (uint8_t)crime_evidence_shooting(ctx, cop)};
     }
     return count;
 }
@@ -458,6 +474,45 @@ static const PeoPedSnap *carry_witness(const PeoFrameCtx *ctx, const PeoConfig *
     return seen;
 }
 
+/* 首枪须指向对方，回击时双方必须互为战斗对象。两枪可能隔帧，也可能都未命中。
+ * 只认嫌犯实际开枪时的位置，不伪造警员目击或袭警伤害。 */
+static void sample_exchange(const PeoFrameCtx *ctx, const PeoConfig *cfg, const PeoPedSnap *p,
+                            const CopObservation *o, int fired, CrimeReport *out) {
+    const PeoPedSnap *cop = o->cop;
+    int cop_targets = peo_ped_in_combat_with(cop->ref, p->ref);
+    int cop_fired = o->shooting && cop_targets;
+    if (!fired && !cop_fired) return;
+    if (p->wanted_level || peo_law_has_incident(p->incident_id) || peo_law_report_pending(p->ref) ||
+        (o->history && peo_ref_equal(o->history->cordon_target, p->ref)) ||
+        !crime_evidence_same_space(ctx, p, cop) || (!fired && crime_evidence_defense(ctx, p))) return;
+    FireSample *sample = g_fire;
+    int matched = 0;
+    for (int i = 0; i < CRIME_REPORT_CAPACITY; ++i) {
+        FireSample *s = &g_fire[i];
+        if (s->actor_slot == p->slot && s->cop_slot == cop->slot) {
+            sample = s;
+            matched = s->actor_ptr == p->ptr && s->cop_ptr == cop->ptr &&
+                      peo_ref_equal(s->actor, p->ref) && peo_ref_equal(s->cop, cop->ref) &&
+                      ctx->now_ms - s->ms <= AI_EXCHANGE_MS;
+            break;
+        }
+        if (!s->actor_slot || (sample->actor_slot && ctx->now_ms - s->ms > ctx->now_ms - sample->ms))
+            sample = s;
+    }
+    int mutual = cop_targets && (fired || peo_ped_in_combat_with(p->ref, cop->ref));
+    int reply = matched && (sample->from_cop ? fired : cop_fired);
+    if (!mutual || (!(fired && cop_fired) && !reply)) {
+        *sample = (FireSample){.actor=p->ref, .cop=cop->ref, .actor_ptr=p->ptr, .cop_ptr=cop->ptr,
+                               .scene=p->pos, .actor_slot=p->slot, .cop_slot=cop->slot,
+                               .ms=ctx->now_ms, .from_cop=(uint8_t)cop_fired};
+        return;
+    }
+    *out = (CrimeReport){.source=CR_EXCHANGE, .victim=cop->ref, .observer_slot=cop->slot,
+                         .crime=PEO_CRIME_DISCHARGE_GUN, .stars=attack_stars(cfg, AI_FIREARM),
+                         .scene=fired ? p->pos : sample->scene, .seen_ms=fired ? ctx->now_ms : sample->ms};
+    if (matched) *sample = (FireSample){0};
+}
+
 static void observe_attack(const PeoFrameCtx *ctx, const PeoConfig *cfg,
                            const PeoPedSnap *p, int cops) {
     const CrimeEvidence *evidence = crime_evidence_attack(ctx, p);
@@ -505,7 +560,63 @@ static void observe_attack(const PeoFrameCtx *ctx, const PeoConfig *cfg,
         record_threat(p, ctx->now_ms, passive && old->hideout, AI_ALERT);
         if (passive) old->open_gun = 1;
     }
-    if (!active && cfg->ai_fix_cop_direct_witness) {
+    CrimeReport exchange = {0};
+
+    const PeoPedSnap *witness = NULL;
+    CopObservation *on_foot = NULL;
+    float radius = shooting ? cfg->ai_gun_witness_radius : melee_sight_radius(cfg);
+    float best_d2 = radius * radius;
+    int in_range = 0, attacked_by_cop = 0, cop_shooting = 0;
+    const PeoPedSnap *assault_cop = NULL;
+    for (int j = 0; j < cops; ++j) {
+        CopObservation *o = &g_cops[j];
+        const PeoPedSnap *cop = o->cop;
+        if (!active && (!cfg->ai_cop_attack_create_bc || (!o->shooting && !o->melee))) continue;
+        float d2 = peo_dist_sq(cop->pos, p->pos);
+        int gun_range = d2 <= cfg->ai_gun_witness_radius * cfg->ai_gun_witness_radius;
+        int aimed_at_cop = gun_range && evidence && evidence->shooting &&
+                           peo_ped_in_combat_with(p->ref, cop->ref);
+        if (aimed_at_cop) allow_native_draw(o, ctx->now_ms);
+        int checked_los = 0, clear = 0;
+        if (cfg->ai_cop_attack_create_bc && gun_range) {
+            if (!exchange.crime && (aimed_at_cop || (!active && o->shooting)))
+                sample_exchange(ctx, cfg, p, o, aimed_at_cop, &exchange);
+            /* 明确区分 NPC 袭警与警察攻击 NPC。伤害记录不由本模块清空。 */
+            if (active && (peo_ref_equal(victim, cop->ref) || aimed_at_cop) &&
+                peo_ent_damaged_by(cop->ref, p->ref)) {
+                checked_los = 1;
+                clear = crime_evidence_cop_los(ctx, cop, p);
+                if (clear) assault_cop = cop;
+            }
+            /* 警员射击时误伤的旁观者不能因旧伤害标记获罪。核对双方当前交战对象。 */
+            if ((o->shooting || o->melee) && peo_ent_damaged_by(p->ref, cop->ref) &&
+                peo_ped_in_combat_with(p->ref, cop->ref) &&
+                (o->shooting ? peo_ped_in_combat_with(cop->ref, p->ref) :
+                               peo_ref_equal(crime_evidence_melee_target_raw(ctx, cop), p->ref))) {
+                /* 警员因闯入而接敌，不能倒推出该 NPC 先袭警。真实攻击仍走目击分支。 */
+                if ((!active && o->history && peo_ref_equal(o->history->cordon_target, p->ref)) ||
+                    !crime_evidence_same_space(ctx, p, cop) || (!active && crime_evidence_defense(ctx, p))) continue;
+                attacked_by_cop = 1;
+                cop_shooting |= o->shooting;
+            }
+        }
+        if (!active || !cfg->ai_fix_cop_direct_witness || !(radius > 0.f && d2 <= radius * radius)) continue;
+        int available = melee && !cop->in_vehicle && !peo_ped_is_in_any_vehicle(cop->ref);
+        if (melee && cfg->ai_melee_foot_only && !available) continue;
+        available = available && !o->shooting && !o->melee && !peo_ped_is_in_combat(cop->ref) &&
+                    !peo_ped_is_fleeing(cop->ref) && (!on_foot || d2 < peo_dist_sq(on_foot->cop->pos, p->pos));
+        if (d2 > best_d2 && !available) continue;
+        in_range = 1;
+        if ((shooting || peo_law_cop_facing(cop, p->pos)) &&
+            (checked_los ? clear : crime_evidence_cop_los(ctx, cop, p))) {
+            if (available) on_foot = o;
+            if (d2 <= best_d2) {
+                witness = cop;
+                best_d2 = d2;
+            }
+        }
+    }
+    if (!active && !exchange.crime && cfg->ai_fix_cop_direct_witness) {
         const PeoPedSnap *observer = carry_witness(ctx, cfg, p, cops, crew);
         if (observer) {
             peo_law_note_sighting(p);
@@ -528,59 +639,7 @@ static void observe_attack(const PeoFrameCtx *ctx, const PeoConfig *cfg,
             return;
         }
     }
-    if (!active && !cfg->ai_cop_attack_create_bc) return;
-
-    const PeoPedSnap *witness = NULL;
-    CopObservation *on_foot = NULL;
-    float radius = shooting ? cfg->ai_gun_witness_radius : melee_sight_radius(cfg);
-    float best_d2 = radius * radius;
-    int in_range = 0, attacked_by_cop = 0, cop_shooting = 0;
-    const PeoPedSnap *assault_cop = NULL;
-    for (int j = 0; j < cops; ++j) {
-        CopObservation *o = &g_cops[j];
-        const PeoPedSnap *cop = o->cop;
-        if (!active && !o->shooting && !o->melee) continue;
-        float d2 = peo_dist_sq(cop->pos, p->pos);
-        int gun_range = d2 <= cfg->ai_gun_witness_radius * cfg->ai_gun_witness_radius;
-        int aimed_at_cop = gun_range && evidence && evidence->shooting &&
-                           peo_ped_in_combat_with(p->ref, cop->ref);
-        if (aimed_at_cop) allow_native_draw(o, ctx->now_ms);
-        int checked_los = 0, clear = 0;
-        if (cfg->ai_cop_attack_create_bc && gun_range) {
-            /* 明确区分 NPC 袭警与警察攻击 NPC。伤害记录不由本模块清空。 */
-            if (active && (peo_ref_equal(victim, cop->ref) || aimed_at_cop) &&
-                peo_ent_damaged_by(cop->ref, p->ref)) {
-                checked_los = 1;
-                clear = crime_evidence_cop_los(ctx, cop, p);
-                if (clear) assault_cop = cop;
-            }
-            /* 警员射击时误伤的旁观者不能因旧伤害标记获罪。核对双方当前交战对象。 */
-            if ((o->shooting || o->melee) && peo_ent_damaged_by(p->ref, cop->ref) &&
-                peo_ped_in_combat_with(p->ref, cop->ref) &&
-                (o->shooting ? peo_ped_in_combat_with(cop->ref, p->ref) :
-                               peo_ref_equal(crime_evidence_melee_target_raw(ctx, cop), p->ref))) {
-                /* 警员因闯入而接敌，不能倒推出该 NPC 先袭警。真实攻击仍走目击分支。 */
-                if (!active && o->history && peo_ref_equal(o->history->cordon_target, p->ref)) continue;
-                attacked_by_cop = 1;
-                cop_shooting |= o->shooting;
-            }
-        }
-        if (!active || !cfg->ai_fix_cop_direct_witness || !(radius > 0.f && d2 <= radius * radius)) continue;
-        int available = melee && !cop->in_vehicle && !peo_ped_is_in_any_vehicle(cop->ref);
-        if (melee && cfg->ai_melee_foot_only && !available) continue;
-        available = available && !o->shooting && !o->melee && !peo_ped_is_in_combat(cop->ref) &&
-                    !peo_ped_is_fleeing(cop->ref) && (!on_foot || d2 < peo_dist_sq(on_foot->cop->pos, p->pos));
-        if (d2 > best_d2 && !available) continue;
-        in_range = 1;
-        if ((shooting || peo_law_cop_facing(cop, p->pos)) &&
-            (checked_los ? clear : crime_evidence_cop_los(ctx, cop, p))) {
-            if (available) on_foot = o;
-            if (d2 <= best_d2) {
-                witness = cop;
-                best_d2 = d2;
-            }
-        }
-    }
+    if (!active && !attacked_by_cop && !exchange.crime) return;
     /* 在勤玩家只作证，不能用事后受伤记录补认攻击，也不能冒充现场警员接任务。
      * 同时被警员亲见时沿用原分支，同一人只提交一次。 */
     int duty_witness = observed_attack && !witness && mod_npc_crime_duty_witness(ctx, cfg, p, radius);
@@ -614,6 +673,8 @@ static void observe_attack(const PeoFrameCtx *ctx, const PeoConfig *cfg,
             .source = witness ? CR_OFFICER : CR_DUTY, .observer_slot = witness ? witness->slot : 0,
             .victim = victim, .player_melee = !!player_melee
         });
+    } else if (exchange.crime) {
+        crime_reports_offer(ctx, cfg, p, exchange, NULL);
     } else if (attacked_by_cop) {
         report_attack(ctx, p, cfg, cop_shooting ? AI_FIREARM : AI_UNARMED, cop_shooting,
                       (CrimeReport){.source = CR_CROSSFIRE});
@@ -1295,6 +1356,30 @@ static void schedule_cops(const PeoFrameCtx *ctx, const PeoConfig *cfg, int cops
     if (!g_ai_native) schedule_responses(ctx, cfg, cops, limit - count);
 }
 
+/* Field findings compete in the same per-actor queue as shots, impacts
+ * and civilian testimony. No direct dispatch, forced crime or blind tracking. */
+static void collect_duty_finding(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
+    if (!ctx->player_on_duty) return;
+    PeoEntityRef ref = mod_duty_subject();
+    if (!peo_ref_valid(ref)) return;
+    int stars = 0;
+    uint32_t crime = duty_evidence_crime(ref, &stars);
+    if (!crime || peo_law_report_pending(ref)) return;
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *p = ctx->peds + i;
+        if (!peo_ref_equal(p->ref, ref)) continue;
+        PeoDutyCase c;
+        if (!duty_evidence_subject(p) || p->wanted_level || peo_law_has_incident(p->incident_id) ||
+            !peo_law_eligible(p) || peo_law_duty_case(p, &c) || crime_reports_offence_pending(p) ||
+            !peo_law_same_target(ref, p->ptr, p->slot) || peo_dist_sq(ctx->player_pos, p->pos) > 80.f*80.f ||
+            !peo_ent_on_screen(ref) || !peo_ent_has_los(ctx->player_ref, ref)) return;
+        CrimeReport r = {.source=CR_DUTY, .field_check=1, .crime=crime, .stars=stars, .nonlethal=stars <= 2,
+                         .scene=p->pos, .seen_ms=ctx->now_ms, .observer_slot=peo_entity_slot(ctx->player_ptr)};
+        crime_reports_offer(ctx, cfg, p, r, NULL);
+        return;
+    }
+}
+
 void mod_police_ai_tick(const PeoFrameCtx *ctx) {
     PeoControlPage *ctrl = peo_ctrl();
     if (!ctrl || !ctx || !ctx->player_valid || !ctrl->cfg.ai_enabled || ctx->mission_suspended ||
@@ -1314,9 +1399,11 @@ void mod_police_ai_tick(const PeoFrameCtx *ctx) {
         peo_memset(g_threats, 0, sizeof(g_threats));
         peo_memset(g_native_approach, 0, sizeof(g_native_approach));
         peo_memset(g_history, 0, sizeof(g_history));
+        peo_memset(g_fire, 0, sizeof(g_fire));
         police_assignment_reset_foot();
     }
     crime_reports_begin(ctx, cfg, watch_player_melee(ctx, cfg));
+    if (!cfg->ai_cop_attack_create_bc) peo_memset(g_fire, 0, sizeof(g_fire));
     prune_threats(ctx, cfg);
     int cops = collect_cops(ctx, cfg);
     int observers = cfg->ai_fix_cop_direct_witness ? add_observers(ctx, cops) : cops;
@@ -1328,8 +1415,10 @@ void mod_police_ai_tick(const PeoFrameCtx *ctx) {
         if (peo_is_gang_member_slot(p->slot) && !peo_ped_snapshot_current(p)) continue;
         observe_attack(ctx, cfg, p, observers);
     }
+    collect_duty_finding(ctx, cfg);
     crime_group_tick(ctx, cfg);
     tick_cordon(ctx, cfg, cops);
+    if (cfg->crime_enabled) mod_npc_crime_prioritize_testimony(ctx);
     crime_reports_flush(ctx, cfg);
     /* 仅保留玩家明确建立的警戒现场。普通追捕不征用警员。 */
     if (native && !mod_callvcpd_active_anchor_count()) {

@@ -12,7 +12,7 @@
 #include "mod_duty.h"
 #include "mod_police_ai.h"
 #include "mod_npc_crime.h"
-#include "mod_ambient_crime.h"
+#include "mod_callouts.h"
 #include "mod_pursuit.h"
 #include "pursuit_intercept.h"
 #include "mod_arrest.h"
@@ -22,6 +22,8 @@
 #include "mod_fpv.h"
 #include "mod_hud_gfx.h"
 #include "mod_phone_audio.h"
+#include "radio_display.h"
+#include "radio_case.h"
 
 static volatile uint32_t g_reentry_lock   = 0;
 static uint8_t           g_initialized    = 0;
@@ -139,7 +141,7 @@ static int phone_action(PeoControlPage *ctrl, PeoFrameCtx *ctx, int field, int v
     PeoConfig *cfg = &ctrl->cfg;
     if (ctx->mission_suspended || peo_ent_is_dead(ctx->player_ref)) return 0;
     if (!cfg->vcpd_enabled && (field <= PH_FAKE || field == PH_CALL)) return 0;
-    if (field >= PH_DUTY_SET && field <= PH_DUTY_BACKUP)
+    if (peo_duty_field(field))
         return mod_duty_command(ctx, field, value);
     switch (field) {
         case PH_FPV_START:
@@ -156,10 +158,10 @@ static int phone_action(PeoControlPage *ctrl, PeoFrameCtx *ctx, int field, int v
         case PH_PURSUIT:        return set_module(ctrl, PEO_MOD_PURSUIT, value);
         case PH_ARREST:         return set_module(ctrl, PEO_MOD_ARREST, value);
         case PH_GUARD:          cfg->mission_guard_enabled = (uint8_t)value; break;
-        case PH_RANDOM_MODE:
-            if (cfg->ambient_mode != value) {
-                cfg->ambient_mode = (uint8_t)value;
-                mod_ambient_crime_reset();
+        case PH_CALLOUT_MASK:
+            if (cfg->callout_mask != value) {
+                cfg->callout_mask = (uint8_t)value;
+                if (!value) mod_callouts_reset(ctx);
             }
             break;
         case PH_CALL:
@@ -168,8 +170,6 @@ static int phone_action(PeoControlPage *ctrl, PeoFrameCtx *ctx, int field, int v
                                               cfg->vcpd_crime_index, cfg->vcpd_dispatch_mode)) return 0;
             mod_interact_app_handset(ctx);
             return 1;
-        case PH_TEST_ARREST:    return cfg->arrest_enabled && mod_arrest_spawn_test(ctx);
-        case PH_TEST_PURSUIT:   return cfg->pursuit_enabled && mod_pursuit_spawn_test(ctx);
         case PH_GANG_ENABLED:   cfg->gang_enabled = (uint8_t)value; break;
         case PH_GANG_SIZE:      cfg->gang_wave_size = (uint8_t)value; break;
         case PH_GANG_REINFORCE: cfg->gang_max_reinforce = (uint8_t)value; break;
@@ -189,6 +189,9 @@ static int32_t gang_order_id(void) {
 }
 
 /* 在确认命令前同步开关和计数。切换角色期间不访问上一场景的实体。 */
+static void refresh_phone_state(PeoControlPage *ctrl, const PeoFrameCtx *ctx);
+#include "duty_panel.h"
+
 static void refresh_phone_state(PeoControlPage *ctrl, const PeoFrameCtx *ctx) {
     PeoTelemetry *tel = &ctrl->tel;
     const PeoConfig *cfg = &ctrl->cfg;
@@ -196,7 +199,6 @@ static void refresh_phone_state(PeoControlPage *ctrl, const PeoFrameCtx *ctx) {
     tel->vcpd_active_anchors = valid ? mod_callvcpd_active_anchor_count() : 0;
     tel->gang_active_members = valid ? mod_gang_hit_active_members() : 0;
     tel->gang_wave_current   = valid ? mod_gang_hit_current_wave() : 0;
-    if (!cfg->fruitbasket_enabled) return;
     /* 先在脚本线程完整生成列表，避免宿主读到正在枚举的半张警情表。 */
     PeoPhoneState next = tel->phone;
     int32_t *v = next.value;
@@ -236,12 +238,14 @@ static void refresh_phone_state(PeoControlPage *ctrl, const PeoFrameCtx *ctx) {
     v[PH_GANG_PHASE]     = valid ? mod_gang_hit_order_phase() : PEO_GANG_PHASE_IDLE;
     v[PH_SCANNER_ACTIVE] = valid && tel->scanner_active;
     if (valid) v[PH_ENGLISH] = !peo_language_chinese();
+    mod_callouts_publish(ctx, &next);
     mod_duty_publish(ctx, &next);
-    mod_fpv_phone_publish(ctx, &next);
-    v[PH_RANDOM_MODE] = cfg->ambient_mode;
-    v[PH_RANDOM_STATUS] = valid && cfg->ambient_mode ?
-        mod_ambient_crime_status() : PEO_RANDOM_DISABLED;
+    mod_hud_gfx_set_duty(&next);
+    /* Reserved for 1.42.0 clients. Only the game scanner may play duty audio. */
+    v[PH_DUTY_RADIO] = 0;
+    if (cfg->fruitbasket_enabled) mod_fpv_phone_publish(ctx, &next);
     tel->phone = next;
+    dp_publish(ctx, v);
 }
 
 static int remote_action(PeoControlPage *ctrl, PeoFrameCtx *ctx,
@@ -281,10 +285,6 @@ static int remote_action(PeoControlPage *ctrl, PeoFrameCtx *ctx,
             if (a < 0 || a > 2 || !cfg->vcpd_enabled) return 0;
             mod_callvcpd_set_scanner_override((uint8_t)a);
             return 1;
-        case PEO_CMD_SPAWN_TEST_ARR:
-            return cfg->arrest_enabled && mod_arrest_spawn_test(ctx);
-        case PEO_CMD_SPAWN_TEST_PUR:
-            return cfg->pursuit_enabled && mod_pursuit_spawn_test(ctx);
         case PEO_CMD_SET_MODULE:
             return set_module(ctrl, a, b);
         default: return 0;
@@ -297,6 +297,9 @@ static void handle_remote_commands(PeoControlPage *ctrl, PeoFrameCtx *ctx) {
     int expired = ctrl->cmd_type == PEO_CMD_PHONE &&
                   __atomic_load_n(&ctrl->expired_phone_seq, __ATOMIC_ACQUIRE) == seq;
     int accepted = !expired && remote_action(ctrl, ctx, ctrl->cmd_type, ctrl->cmd_arg0, ctrl->cmd_arg1);
+    if (ctrl->cmd_type == PEO_CMD_PHONE && ctrl->cmd_arg0 == PH_DUTY_GARAGE)
+        peo_logf("[Garage] phone accepted=%d expired=%d suspended=%d active=%d",
+                 accepted, expired, ctx->mission_suspended, ctx->player_on_duty);
     refresh_phone_state(ctrl, ctx);
     ctrl->cmd_rejected = accepted ? 0 : seq;
     __atomic_store_n(&ctrl->cmd_ack, seq, __ATOMIC_RELEASE);
@@ -314,8 +317,9 @@ static void release_phone_audio(void) {
 static void shutdown_all_modules(PeoControlPage *ctrl) {
     if (g_shut_down) return;
     mod_arrest_invalidate_snapshot();
-    mod_duty_reset();
-    mod_ambient_crime_reset();
+    dp_reset();
+    mod_duty_reset(&g_frame);
+    mod_callouts_reset(&g_frame);
     g_frame.player_on_duty = 0;
     mod_fpv_reset();
     mod_phone_ui_shutdown();
@@ -377,6 +381,20 @@ static void tick_camera_and_hud(PeoControlPage *ctrl, uint32_t now_ms, int fresh
         mod_fpv_tick(&g_frame, now_ms);
     }
     ctrl->tel.script_stage = PEO_STAGE_HUD;
+    /* The latest completed caption can be drawn between world snapshots.
+     * Keep all scene and person queries on the regular business tick. */
+    peo_radio_display(ctrl, now_ms, g_frame.player_valid && !g_frame.mission_suspended);
+    if (fresh_snapshot) {
+        static uint32_t sampled;
+        if (radio_card_live && (!sampled || now_ms-sampled>=250U)) {
+            static PeoRadioCase snapshot;
+            uint32_t previous=sampled && !snapshot.player_wanted ? snapshot.key : 0;
+            radio_case_snapshot(&g_frame,&snapshot,previous);
+            mod_hud_radio_case(&snapshot,now_ms);
+            sampled=now_ms;
+        }
+        if (!radio_card_live) sampled=0;
+    }
     if (g_frame.player_valid && !g_frame.mission_suspended)
         mod_hud_gfx_draw_frame(now_ms);
 }
@@ -406,6 +424,7 @@ void peo_on_script_tick(void) {
     uint32_t now_ms = peo_game_time_ms();
     /* 最小节流 50ms (~20Hz)，既保持响应又不增加每帧主循环负担 */
     if (g_initialized && (now_ms - g_last_frame_ms < 50U)) {
+        mod_phone_ui_panel_frame(&g_frame, now_ms);
         tick_camera_and_hud(ctrl, now_ms, 0);
         ctrl->tel.script_stage = PEO_STAGE_IDLE;
         atomic_xchg_u32(&g_reentry_lock, 0U);
@@ -418,8 +437,8 @@ void peo_on_script_tick(void) {
         g_initialized = 1;
         peo_rand_seed(now_ms ^ (uint32_t)(ctrl->resident_base >> 12));
         mod_callvcpd_init();
-        mod_duty_reset();
-        mod_ambient_crime_reset();
+        mod_duty_reset(NULL);
+        mod_callouts_reset(NULL);
         mod_police_ai_init();
         mod_npc_crime_init();
         mod_pursuit_init();
@@ -447,6 +466,18 @@ void peo_on_script_tick(void) {
     mod_duty_update(&g_frame);
     /* 任务前记录本帧游戏时间，避免最后一次阶段采样落后一个遥测周期。 */
     ctrl->tel.game_time_ms = g_frame.now_ms;
+    if (ctrl->cfg.vcpd_phone_app_enabled && ctrl->cfg.fruitbasket_enabled) {
+        /* This snapshot only tells Radio when the world is available.
+         * Dispatch audio has no dependence on nearby characters. */
+        if (!ctrl->tel.radio.seq || g_frame.now_ms - ctrl->tel.radio.now_ms >= 100U) {
+            PeoRadioBatch sample = { .seq = ctrl->tel.radio.seq + 1, .now_ms = g_frame.now_ms,
+                .suspended = !g_frame.player_valid || g_frame.mission_suspended };
+            if (!sample.seq) sample.seq = 1;
+            if ((radio_channels & 1u) && !sample.suspended)
+                sample.tuning = peo_car_radio(g_frame.player_ref);
+            ctrl->tel.radio = sample;
+        }
+    }
     unsigned first = startup_begin(&g_frame);
     ctrl->tel.script_stage = PEO_STAGE_LAW;
     peo_law_restore_targets(&g_frame);
@@ -455,16 +486,18 @@ void peo_on_script_tick(void) {
     ctrl->tel.script_stage = PEO_STAGE_WORLD;
     tick_welcome(&g_frame);
     if (!g_frame.player_valid) {
+        peo_radio_display(ctrl, g_frame.now_ms, 0);
+        dp_reset();
         peo_law_release_player_shield(&g_frame);
         if (peo_ref_valid(g_last_player)) g_world_lost = 1;
-        mod_ambient_crime_reset();
+        mod_callouts_reset(&g_frame);
         mod_arrest_invalidate_snapshot();
         mod_fpv_reset();
         mod_interact_invalidate();
         mod_hud_gfx_invalidate();
         mod_phone_ui_suspend();
         mod_police_ai_tick(&g_frame);
-        /* 保留 Blip、加载请求和测试车辆的所有权，等脚本上下文恢复再回收。 */
+        /* 保留 Blip、加载请求和车辆的所有权，等脚本上下文恢复再回收。 */
         handle_remote_commands(ctrl, &g_frame);
         refresh_phone_state(ctrl, &g_frame);
         ctrl->tel.mission_suspended = 1;
@@ -476,6 +509,7 @@ void peo_on_script_tick(void) {
 
     if (g_world_lost || (peo_ref_valid(g_last_player) &&
                          !peo_ref_equal(g_last_player, g_frame.player_ref))) {
+        dp_reset();
         peo_law_release_player_shield(&g_frame);
         mod_arrest_invalidate_snapshot();
         mod_fpv_reset();
@@ -488,7 +522,7 @@ void peo_on_script_tick(void) {
          * still finish within its original window for this same player. */
         pursuit_intercept_reset();
         mod_pursuit_shutdown(&g_frame);
-        mod_ambient_crime_reset();
+        mod_callouts_reset(&g_frame);
         mod_npc_crime_shutdown(&g_frame);
         mod_police_ai_shutdown(&g_frame);
         mod_gang_hit_shutdown(&g_frame);
@@ -525,6 +559,7 @@ void peo_on_script_tick(void) {
     ctrl->tel.script_stage = PEO_STAGE_PHONE;
     if (first) peo_logf("[Startup] before-phone");
     mod_phone_ui_script_tick(&g_frame);
+    dp_input(ctrl, &g_frame, mod_phone_ui_take_panel());
     if (first) peo_logf("[Startup] before-interact");
     mod_phone_audio_tick(g_frame.now_ms);
     mod_interact_call_tick(&g_frame);
@@ -541,8 +576,8 @@ void peo_on_script_tick(void) {
     ctrl->tel.script_stage = PEO_STAGE_POLICE;
     if (first) peo_logf("[Startup] before-police");
     mod_police_ai_tick(&g_frame);
-    ctrl->tel.script_stage = PEO_STAGE_AMBIENT;
-    mod_ambient_crime_tick(&g_frame);
+    ctrl->tel.script_stage = PEO_STAGE_CALLOUTS;
+    mod_callouts_tick(&g_frame);
     ctrl->tel.script_stage = PEO_STAGE_CRIME;
     if (first) peo_logf("[Startup] before-crime");
     mod_npc_crime_tick(&g_frame);

@@ -12,6 +12,7 @@ APPS = (
     ("didihit", "滴滴打人"),
     ("peofpv", "FPV 无人机"),
     ("peobodycam", "执法记录仪"),
+    ("peoradio", "Radio"),
 )
 GAME, SDK = "01.002.001", "0.3.7"
 

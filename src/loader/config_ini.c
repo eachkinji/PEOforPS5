@@ -44,9 +44,6 @@ static const Field fields[] = {
     FIELD("callVCPD", "close_block_grace_ms", vcpd_close_block_grace_ms, U32, 0, 5000),
     FIELD("callVCPD", "block_controls", vcpd_block_controls, U8, 0, 1),
     FIELD("PursuitDispatch", "manual_dispatch_enabled", pursuit_manual_dispatch, U8, 0, 1),
-    FIELD("PursuitDispatch", "test_spawn_stars", pursuit_test_stars, U8, 1, 5),
-    FIELD("PursuitDispatch", "test_spawn_snap_road", pursuit_test_snap_road, U8, 0, 1),
-    FIELD("PursuitDispatch", "test_spawn_distance", pursuit_test_distance, F32, 6, 60),
     FIELD("callVCPD", "scanner_radio_mode", vcpd_scanner_mode, U8, 0, 2),
     FIELD("NpcCrimeReport", "report_armed_combat", crime_report_armed, U8, 0, 1),
     FIELD("NpcCrimeReport", "stars_carjack", crime_stars_carjack, U8, 1, 5),
@@ -187,9 +184,9 @@ static const Field fields[] = {
     FIELD("ArrestNPC", "standoff_confirm_ms", arrest_standoff_ms, U32, 0, 86400000),
     FIELD("ArrestNPC", "standoff_ms", arrest_standoff_ms, U32, 0, 86400000),
     FIELD("ArrestNPC", "arrest_timeout_ms", arrest_timeout_ms, U32, 500, 3600000),
-    FIELD("RandomCrime", "mode", ambient_mode, U8, 0, 2),
-    FIELD("RandomCrime", "min_quiet_sec", ambient_min_sec, U32, 15, 3600),
-    FIELD("RandomCrime", "max_quiet_sec", ambient_max_sec, U32, 15, 3600),
+    FIELD("Callouts", "families", callout_mask, U8, 0, 15),
+    FIELD("Callouts", "min_quiet_sec", callout_min_sec, U32, 15, 3600),
+    FIELD("Callouts", "max_quiet_sec", callout_max_sec, U32, 15, 3600),
 };
 #undef FIELD
 
@@ -308,7 +305,7 @@ static void write_default_ini(const char *path) {
         "stars_carjack=2\n"
         "; Check interior and height. Distant bystanders must face non-gunshot events.\n"
         "witness_require_los=1\n"
-        "max_tracked_criminals=8\n"
+        "max_tracked_criminals=16\n"
         "allow_report_when_player_wanted=1\n"
         "notify_mode=1\n"
         "notify_show_detail=0\n"
@@ -372,9 +369,6 @@ static void write_default_ini(const char *path) {
         "; 0 legacy, 1 native, 2 initial, 3 last sight, 4 guarded assistance\n"
         "response_mode=4\n"
         "manual_dispatch_enabled=0\n"
-        "test_spawn_stars=3\n"
-        "test_spawn_snap_road=1\n"
-        "test_spawn_distance=16.0\n"
         "star_1_to_2_sec=45\n"
         "star_2_to_3_sec=100\n"
         "star_3_to_4_sec=120\n"
@@ -425,10 +419,10 @@ static void write_default_ini(const char *path) {
         "native_nonlethal_radius=80.0\n"
         "standoff_confirm_ms=2500\n"
         "arrest_timeout_ms=14000\n\n"
-        "[RandomCrime]\n"
-        "mode=0\n"
-        "min_quiet_sec=45\n"
-        "max_quiet_sec=90\n",
+        "[Callouts]\n"
+        "families=15\n"
+        "min_quiet_sec=75\n"
+        "max_quiet_sec=150\n",
         f);
     fclose(f);
 }
@@ -474,13 +468,14 @@ int peo_load_ini(const char *path, PeoConfig *cfg, PeoHostSettings *host) {
             s = trim(s + 1);
             if (!strcasecmp(s, "general")) s = "Global";
             if (strlen(s) < sizeof(sec)) strcpy(sec, s);
-            if (!strcasecmp(sec, "RandomCrime")) current_file = 1;
+            if (!strcasecmp(sec, "Callouts") || !strcasecmp(sec, "RandomCrime")) current_file = 1;
             continue;
         }
         char *eq = strchr(s, '=');
         if (!eq) continue;
         *eq = 0;
         char *k = trim(s), *v = trim(eq + 1);
+        if (!strcasecmp(sec, "RandomCrime") || !strncasecmp(k, "test_spawn_", 11)) continue;
         if (!strcasecmp(sec, "NpcCrimeReport")) {
             if (!strcasecmp(k, "use_native_witness")) continue;
             if (!strcasecmp(k, "one_blue_circle")) k = "one_blue_circle_at_a_time";
@@ -495,7 +490,7 @@ int peo_load_ini(const char *path, PeoConfig *cfg, PeoHostSettings *host) {
                 ok = apply_number(cfg, &defaults, field, v);
                 if (ok && field->offset == offsetof(PeoConfig, fruitbasket_enabled)) phone_setting = 1;
                 if (ok && field->offset >= offsetof(PeoConfig, vcpd_scanner_mode) &&
-                    field->offset < offsetof(PeoConfig, ambient_mode) &&
+                    field->offset < offsetof(PeoConfig, callout_mask) &&
                     field->offset != offsetof(PeoConfig, crime_blip_live) &&
                     field->offset != offsetof(PeoConfig, crime_one_circle) &&
                     field->offset != offsetof(PeoConfig, crime_skip_cop_radius)) has_v8_settings = 1;
@@ -528,10 +523,10 @@ int peo_load_ini(const char *path, PeoConfig *cfg, PeoHostSettings *host) {
     if (stock_file && phone_setting && old_times && has_steps && !current_file &&
         cfg->vcpd_max_reinforce == 10) cfg->vcpd_max_reinforce = defaults.vcpd_max_reinforce;
     if (host) *host = settings;
-    if (cfg->ambient_min_sec > cfg->ambient_max_sec) {
+    if (cfg->callout_min_sec > cfg->callout_max_sec) {
         fprintf(stderr, "[ini] min_quiet_sec must not exceed max_quiet_sec\n");
-        cfg->ambient_min_sec = defaults.ambient_min_sec;
-        cfg->ambient_max_sec = defaults.ambient_max_sec;
+        cfg->callout_min_sec = defaults.callout_min_sec;
+        cfg->callout_max_sec = defaults.callout_max_sec;
     }
     if (cfg->pursuit_star3_ms >= cfg->pursuit_star4_ms || cfg->pursuit_star4_ms >= cfg->pursuit_star5_ms) {
         fprintf(stderr, "[ini] star3_after_ms < star4_after_ms < star5_after_ms required\n");

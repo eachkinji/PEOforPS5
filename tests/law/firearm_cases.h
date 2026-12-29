@@ -11,6 +11,11 @@ static void firearm_scene(int order, float distance) {
 }
 
 static void test_firearm_cases(void) {
+    firearm_scene(0, 12.f);
+    frame.duty_buddy = entities[3].p->ref;
+    tick(0);
+    assert(reports == 1 && officer_submit == 1 && !tasks && !mod_police_ai_engaged_count());
+
     /* No shots, damage, combat or existing cases. Same rule for a passerby,
      * a normal hit order and a hold order, including the exact boundary. */
     for (int order = 0; order < 3; ++order) {

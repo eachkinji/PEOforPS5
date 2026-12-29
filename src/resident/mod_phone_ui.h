@@ -4,9 +4,16 @@
  */
 #pragma once
 #include "game_api.h"
+#include "duty_panel_input.h"
 
 void mod_phone_ui_init(void);
 void mod_phone_ui_script_tick(const PeoFrameCtx *ctx);
+/* On frames between two script updates only sample and mask panel input. */
+void mod_phone_ui_panel_frame(const PeoFrameCtx *ctx, uint32_t now_ms);
+/* Script thread only. Consume one DutyPanelInput and acknowledge the
+ * resulting menu visibility, including after non-input state changes. */
+int mod_phone_ui_take_panel(void);
+void mod_phone_ui_set_panel(int open);
 void mod_phone_ui_suspend(void); /* 失去玩家/脚本上下文时仅撤销输入与页面 */
 void mod_phone_ui_shutdown(void);
 

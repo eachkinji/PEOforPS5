@@ -11,7 +11,7 @@
  *      - 独立 3D 手机模式接收导航键，FPV 与执法记录仪仅在手机应用确认且收起手机后接管输入
  *      - 将应用内操作事件推入无锁环形事件队列，绝不在此线程调用任何游戏脚本 Native
  *   3. 脚本主线程 (mod_phone_ui_script_tick):
- *      - 消费按键事件队列，在合法脚本线程安全执行呼叫 VCPD、撤回警情、切电台、五模块开关与测试生成
+ *      - 消费按键事件队列，在合法脚本线程安全执行呼叫 VCPD、撤回警情、切电台、五模块开关
  */
 #include "mod_phone_ui.h"
 #include "ps5_offsets.h"
@@ -640,6 +640,7 @@ static int g_pad_eat_stick;
 static uint32_t g_pad_last_ms;
 
 #include "fpv_pad_input.h"
+#include "duty_input.h"
 
 static int str_contains(const char *hay, const char *needle) {
     if (!hay || !needle) return 0;
@@ -1049,6 +1050,7 @@ static void process_pad(int handle, uint8_t *raw, uint32_t state) {
         fpv_pad_lost();
     if (g_pad_state != generation || g_pad_primary_handle < 0 ||
         (handle != g_pad_primary_handle && now - g_pad_last_ms >= PHONE_FRESH_MS)) {
+        __atomic_store_n(&g_duty_mask, 0U, __ATOMIC_RELEASE);
         g_pad_state = generation;
         g_pad_primary_handle = handle;
         g_pad_prev_mask = mask;
@@ -1057,6 +1059,9 @@ static void process_pad(int handle, uint8_t *raw, uint32_t state) {
     }
     if (handle != g_pad_primary_handle) return;
     g_pad_last_ms = now;
+    /* Publish physical buttons only. A stick can move the player while
+     * the menu is open and must never start a hold or change selection. */
+    duty_publish_sample(cur, now);
     PhoneGrid grid = read_grid();
     int on_phone = (state & UI_PHONE) && grid_fresh(grid, now);
     uint32_t edge = mask & ~g_pad_prev_mask;
@@ -1119,6 +1124,8 @@ static void process_pad(int handle, uint8_t *raw, uint32_t state) {
     }
     if (phone_stopping(peo_ctrl()) || ((state ^ __atomic_load_n(&g_ui, __ATOMIC_ACQUIRE)) & ~UI_FLAGS)) return;
     eat |= fpv_pad_capture(fpv, now, cur, raw, calling || on_phone || (state & UI_OPEN));
+    if (!calling && !on_phone && !(state & UI_OPEN) && !(uint8_t)fpv && !fpv_quick_busy(now))
+        eat |= duty_capture_mask(now);
     if (eat & cur) {
         cur &= ~eat;
         peo_memcpy(raw, &cur, sizeof(cur));
@@ -1138,9 +1145,12 @@ int peo_on_pad_read_state(int handle, void *pad_data) {
     if (rc != 0 || !pad_data) {
         if (handle == g_pad_primary_handle) {
             fpv_pad_lost();
+            __atomic_store_n(&g_duty_sample, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_duty_mask, 0U, __ATOMIC_RELEASE);
             g_pad_primary_handle = -1;
         }
-    } else if ((state & UI_PHONE) || __atomic_load_n(&g_quick_input, __ATOMIC_ACQUIRE) ||
+    } else if ((state & UI_PHONE) || __atomic_load_n(&g_panel_sampling, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&g_quick_input, __ATOMIC_ACQUIRE) ||
                (uint8_t)__atomic_load_n(&g_fpv_command, __ATOMIC_ACQUIRE)) {
         process_pad(handle, pad_data, state);
     }
@@ -1213,9 +1223,8 @@ static void rebuild_page_text(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
         peo_snprintf(g_ph.rows_buf[4], sizeof(g_ph.rows_buf[4]), (zh ? "逃犯追捕升星:  [ %s ]" : "Escalation  [ %s ]"), cfg->pursuit_enabled ? (zh ? "开" : "On") : (zh ? "关" : "Off"));
         peo_snprintf(g_ph.rows_buf[5], sizeof(g_ph.rows_buf[5]), (zh ? "非致命抓捕押送: [ %s ]" : "Arrests  [ %s ]"), cfg->arrest_enabled ? (zh ? "开" : "On") : (zh ? "关" : "Off"));
         peo_snprintf(g_ph.rows_buf[6], sizeof(g_ph.rows_buf[6]), (zh ? "任务自动暂停:  [ %s ]" : "Mission pause  [ %s ]"), cfg->mission_guard_enabled ? (zh ? "开" : "On") : (zh ? "关" : "Off"));
-        peo_strlcpy(g_ph.rows_buf[7], (zh ? "测试  左逮捕  右或叉键追捕" : "Tests   ← Arrest   → Chase"), sizeof(g_ph.rows_buf[7]));
-        g_ph.row_count = 8;
-        peo_strlcpy(g_ph.hint_buf, g_ph.cursor == 7 ? (zh ? "左右启动对应测试  圆圈键返回" : "←→ Start test   ○ Back") :
+        g_ph.row_count = 7;
+        peo_strlcpy(g_ph.hint_buf,
                     (zh ? "上下选  左右或叉键切换  圆圈键返回" : "↑↓ Select   ←→ Toggle   ○ Back"), sizeof(g_ph.hint_buf));
     } else {
         static const char *const k_veh_names[4] = { "帮派默认", "面包车", "摩托车", "黑帮车" };
@@ -1300,7 +1309,12 @@ static void reset_input(uint32_t modes) {
     g_last_refresh_ms = 0U;
 }
 
+/* Do not sample a stale player reference during the short ticks after
+ * suspension. Only a successful script snapshot re-enables input. */
 void mod_phone_ui_suspend(void) {
+    __atomic_store_n(&g_panel_sampling, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_duty_sample, 0U, __ATOMIC_RELEASE);
+    duty_input_reset("suspended");
     fpv_pad_disable();
     vcpd_quick_suspend();
     reset_input(0U);
@@ -1456,15 +1470,6 @@ static void handle_app_event(uint8_t ev, const PeoFrameCtx *ctx, PeoConfig *cfg)
                 }
                 break;
             case 6: if (left || right || accept) cfg->mission_guard_enabled = (uint8_t)!cfg->mission_guard_enabled; break;
-            case 7:
-                if (left) {
-                    if (!cfg->arrest_enabled) peo_hud_show_text("测试逮捕: 请先开启逮捕模块");
-                    else mod_arrest_spawn_test(ctx);
-                } else if (right || accept) {
-                    if (!cfg->pursuit_enabled) peo_hud_show_text("测试追捕: 请先开启追捕模块");
-                    else mod_pursuit_spawn_test(ctx);
-                }
-                break;
             default:
                 break;
         }
@@ -1556,6 +1561,17 @@ static void publish_page(void) {
     }
 }
 
+void mod_phone_ui_panel_frame(const PeoFrameCtx *ctx, uint32_t now_ms) {
+    if (!__atomic_load_n(&g_panel_sampling, __ATOMIC_ACQUIRE)) return;
+    PeoControlPage *ctrl = peo_ctrl();
+    if (phone_stopping(ctrl) || !ctx || !ctx->player_valid || ctx->mission_suspended) {
+        duty_input_reset("suspended");
+        return;
+    }
+    duty_input_tick(ctx, now_ms, !ctrl->cfg.vcpd_enabled ? "disabled" :
+                    (g_ph.app_open || ctrl->tel.phone_gfx_ready) ? "phone" : NULL);
+}
+
 void mod_phone_ui_script_tick(const PeoFrameCtx *ctx) {
     PeoControlPage *ctrl = peo_ctrl();
     if (phone_stopping(ctrl) || !ctx || !ctx->player_valid || ctx->mission_suspended ||
@@ -1579,7 +1595,11 @@ void mod_phone_ui_script_tick(const PeoFrameCtx *ctx) {
     int camera_input = ctrl->camera_native_input &&
                        (g_native_fpv.mode == 2 || g_native_fpv.mode == 3 ||
                         (g_native_fpv.buttons.drain & (1U << 4)));
-    vcpd_quick_tick(ctx, ctrl, fresh || g_ph.app_open || camera_input);
+    vcpd_quick_tick(ctx, ctrl, fresh || g_ph.app_open || camera_input ||
+                   duty_input.open || duty_input.panel || duty_input.held);
+    __atomic_store_n(&g_panel_sampling, !!cfg->vcpd_enabled, __ATOMIC_RELEASE);
+    duty_input_tick(ctx, ctx->now_ms, !cfg->vcpd_enabled ? "disabled" :
+                    (fresh || g_ph.app_open) ? "phone" : camera_input ? "camera" : NULL);
     ctrl->tel.phone_gfx_ready = (uint8_t)fresh;
     if (!fresh || mod_interact_is_calling()) {
         if (g_ph.app_open || (state & (UI_FOCUS_MASK | UI_OPEN)) ||

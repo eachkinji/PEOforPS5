@@ -49,11 +49,11 @@ static struct {
     int holsters, grapple_requests, grapple_rejected, grappler, action_reads;
     int reverse, brakes, standing_events, upright_events, release_off, release_still_on, ignored_release;
     uint32_t officer_action, suspect_action;
-    int other_fight, drawn, melee, cop_firing, releases;
+    int other_fight, drawn, melee, cop_firing;
     int task_owner, wait_logs, no_los_logs, case_logs;
     int seat_count, blocked, no_car, lost, armed, shooting, cuffed, stale, native, arresting;
     int clears, cuffs_on, cuffs_off, ignore_cuffs, missing_cuffs, enters, driver_orders, drives, style,
-        clamps, arrests, approaches, backup, backup_denied, cancelled, busy, reports, spawn_done;
+        clamps, arrests, approaches, backup, backup_denied;
 } m;
 
 void *peo_memset(void *p, int v, size_t n) { return memset(p, v, n); }
@@ -259,7 +259,6 @@ void peo_task_gang_run_to(PeoEntityRef r, PeoVec3 to) {
     m.step_goal = to;
 }
 void peo_task_go_to_entity(PeoEntityRef r, PeoEntityRef s, int ms, float d, float v) { ++m.approaches; }
-void peo_ped_set_no_longer_needed(PeoEntityRef r) { assert(r.lo == SUS); ++m.releases; }
 int peo_ped_is_in_any_vehicle(PeoEntityRef r) { return peo_ref_valid(m.vehicles[r.lo]); }
 PeoEntityRef peo_ped_get_vehicle(PeoEntityRef r) { return m.vehicles[r.lo]; }
 int peo_veh_seat_count(PeoEntityRef v) { return m.seat_count; }
@@ -353,27 +352,6 @@ void peo_law_clear(const PeoFrameCtx *ctx, PeoEntityRef r) {
     m.closed = 1;
     if (!m.slow_clear) STARS = 0;
 }
-int peo_law_report(const PeoFrameCtx *ctx, PeoEntityRef r, PeoVec3 pos, uint32_t c, int stars, int nl) {
-    assert(stars == 1 && nl == 1 && c == PEO_CRIME_ASSAULT_MELEE);
-    ++m.reports;
-    return 1;
-}
-uint64_t peo_pick_loaded_civilian_model(const PeoFrameCtx *ctx) { return 1; }
-int peo_async_ped_start(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx, uint64_t model,
-                        PeoVec3 pos, float heading, uint8_t tag, uint8_t extra) {
-    if (m.busy || req->active) return 0;
-    req->active = 1;
-    return 1;
-}
-int peo_async_ped_poll(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx, PeoEntityRef *out, void **ptr) {
-    if (!m.spawn_done) return 0;
-    req->active = 0;
-    *out = REF(SUS);
-    *ptr = actors[SUS];
-    return 1;
-}
-void peo_async_ped_cancel(PeoAsyncPedSpawn *req) { req->active = 0; ++m.cancelled; }
-
 #include "mod_arrest.c"
 
 static void reset(void) {
@@ -1458,32 +1436,24 @@ static void test_abandonment(void) {
     puts("PASS arrest incapacitation, owned case timeout, delayed closure and external case isolation");
 }
 
-static void test_spawn(void) {
-    reset(); m.busy = 1; assert(!mod_arrest_spawn_test(&frame));
-    m.busy = 0; assert(mod_arrest_spawn_test(&frame)); assert(!mod_arrest_spawn_test(&frame));
-    ctrl.cfg.arrest_enabled = 0; tick(50); tick(50);
-    assert(m.cancelled == 1 && !m.reports);
-    reset(); assert(mod_arrest_spawn_test(&frame)); m.spawn_done = 1; tick(50);
-    assert(m.reports == 1 && !m.releases && g_sessions[0].test_subject);
-    mod_arrest_shutdown(&frame); mod_arrest_shutdown(&frame);
-    assert(m.releases == 1);
+static void test_delayed_case_in_full_scan(void) {
     reset();
-    frame.peds[0] = (PeoPedSnap){0}; /* generated subject not in scan */
+    frame.peds[PEO_MAX_SCANNED_PEDS-1] = frame.peds[0];
+    frame.peds[0] = (PeoPedSnap){0};
     frame.ped_count = PEO_MAX_SCANNED_PEDS;
-    assert(mod_arrest_spawn_test(&frame));
-    m.spawn_done = 1; CASE_ID = 0; tick(50);
-    assert(!m.releases && !mod_arrest_active_count() && !mod_arrest_spawn_test(&frame));
-    CASE_ID = 123; tick(150);
-    assert(!m.releases && g_sessions[0].test_subject && m.holsters == 1);
+    frame.peds[PEO_MAX_SCANNED_PEDS-1].incident_id = CASE_ID = 0;
+    tick(50);
+    assert(!mod_arrest_active_count());
+    frame.peds[PEO_MAX_SCANNED_PEDS-1].incident_id = CASE_ID = 123;
+    tick(150);
+    assert(mod_arrest_active_count() == 1 && m.holsters == 1);
     m.stale = 1;
     tick(50);
-    assert(!mod_arrest_active_count() && !m.releases);
-    reset(); frame.ped_count = 0; assert(mod_arrest_spawn_test(&frame));
-    m.spawn_done = 1; tick(50); tick(45000);
-    assert(!mod_arrest_active_count() && m.releases == 1 && !peo_ref_valid(g_waiting.ref));
-    reset(); assert(mod_arrest_spawn_test(&frame)); m.spawn_done = 1; m.armed = 1; tick(50);
-    assert(!m.reports && m.releases == 1 && !mod_arrest_active_count());
-    puts("PASS test suspect retained until handoff, scan saturation, late case, stale generation and release");
+    assert(!mod_arrest_active_count());
+    mod_arrest_shutdown(&frame);
+    mod_arrest_shutdown(&frame);
+    assert(!mod_arrest_active_count());
+    puts("PASS scan saturation, late case, stale generation and repeated shutdown");
 }
 
 #include "parity_cases.h"
@@ -1518,7 +1488,7 @@ int main(void) {
     test_getup_retry();
     test_ko_before_officer();
     test_abandonment();
-    test_spawn();
-    puts("PASS arrest snapshot, contact, cuffs, vehicle, completion and test spawn");
+    test_delayed_case_in_full_scan();
+    puts("PASS arrest snapshot, contact, cuffs, vehicle and completion");
     return 0;
 }

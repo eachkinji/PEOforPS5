@@ -35,7 +35,13 @@ static const char *status(void) {
         awaiting_reply = 0;
         switch (reply) {
             case PEO_ACCEPTED: message(local_text("PEO 已受理", "Accepted")); break;
-            case PEO_REJECTED: message(local_text("请求被拒绝", "Declined")); break;
+            case PEO_REJECTED:
+                if (sent_field == PH_DUTY_GARAGE) {
+                    if (!get(PH_DUTY_ACTIVE)) message(local_text("请先上岗", "Go on duty first"));
+                    else if (get(PH_DUTY_CAR)) message(local_text("警车状态已变，请核对", "Check vehicle status"));
+                    else message(local_text("请在警局或室外停稳后重试", "Stop near a station or outdoors"));
+                } else message(local_text("请求被拒绝", "Declined"));
+                break;
             case PEO_BUSY: message(local_text("繁忙，请稍后再试", "Busy, try again")); break;
             case PEO_TIMEOUT: message(local_text("超时，请核实结果", "Timed out, check status")); break;
             case PEO_ERROR: message(local_text("通信异常", "Connection error")); break;
@@ -62,8 +68,6 @@ static int allowed(int field) {
         return 0;
     }
     if (field == PH_CALL && get(PH_CALLING)) return 0;
-    if (field == PH_TEST_ARREST && !get(PH_ARREST)) { message(local_text("请先开启抓捕", "Enable arrests first")); return 0; }
-    if (field == PH_TEST_PURSUIT && !get(PH_PURSUIT)) { message(local_text("请先开启追捕", "Enable pursuits first")); return 0; }
     return 1;
 }
 
@@ -94,6 +98,10 @@ static void ask(int action, int next, const char *text) {
     phone_page(next);
 }
 
+static int supply_review(void) {
+    return review.action == PH_DUTY_EQUIP || review.action == PH_DUTY_BUY;
+}
+
 static int is_current(void) {
     if (peo_client_session() != review.session || !peo_client_online()) return 0;
     double age = phone_now() - review.opened;
@@ -101,6 +109,24 @@ static int is_current(void) {
     if (review.action == PH_GANG_CANCEL &&
         review.before.value[PH_GANG_ORDER_ID] != get(PH_GANG_ORDER_ID)) {
         message(local_text("订单已变，请重新确认", "Order changed, confirm again"));
+        return 0;
+    }
+    if ((review.action == PH_DUTY_SET || supply_review()) && (!get(PH_DUTY_ACTIVE) ||
+        review.before.value[PH_DUTY_KEY] != get(PH_DUTY_KEY) ||
+        review.before.value[PH_DUTY_ROLE] != get(PH_DUTY_ROLE) ||
+        review.before.value[PH_DUTY_SELECTED] != get(PH_DUTY_SELECTED) ||
+        review.before.value[PH_DUTY_FIELD] != get(PH_DUTY_FIELD) ||
+        review.before.value[PH_DUTY_EVENT_ACTIVE] != get(PH_DUTY_EVENT_ACTIVE))) {
+        message(local_text("执勤状态已变，请重新确认", "Shift changed, confirm again"));
+        return 0;
+    }
+    if (supply_review() && (review.before.value[PH_DUTY_POST] != get(PH_DUTY_POST) ||
+        !get(PH_DUTY_POST) || (unsigned)get(PH_DUTY_POST_M) > 30)) {
+        message(local_text("请步行到警局 30 米内", "Walk within 30 m of the station"));
+        return 0;
+    }
+    if (review.action == PH_DUTY_BUY && review.before.value[PH_DUTY_PAY] != get(PH_DUTY_PAY)) {
+        message(local_text("余额已变，请重新确认", "Balance changed, confirm again"));
         return 0;
     }
     return allowed(review.action);
@@ -151,6 +177,8 @@ static int input(int ev) {
             peo_client_poll();
             if (is_current()) {
                 int value = review.action == PH_GANG_CANCEL ? review.before.value[PH_GANG_ORDER_ID] : 0;
+                if (review.action == PH_DUTY_SET || supply_review())
+                    value = review.before.value[PH_DUTY_KEY];
                 submit(review.action, value);
             }
         }

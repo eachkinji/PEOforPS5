@@ -30,8 +30,9 @@ def check_home(slug, first, last, labels, colors):
     program = (folder / "build" / (slug + ".elf")).read_bytes()
     if not screen or screen not in program:
         raise ValueError(f"{slug} preview layout differs from the embedded screen")
+    home = re.split(rb"GRP_\w+_P1(?![0-9])", screen, maxsplit=1)[0]
     markers = re.findall(rb"GRP_(?:Report|Manage|Options)_P0|NAV_(?:Report|Manage)\d+_P0|ROW_[A-Z_]+_P0|"
-                         rb"TXT_Chevron|TXT_Shortcut|RECT_Icon|TXT_PageName_P0", screen)
+                         rb"TXT_Chevron|TXT_Shortcut|RECT_Icon|TXT_PageName_P0", home)
     expected = [b"ROW_SETTINGS_P0", b"NAV_Report0_P0", b"ROW_" + first + b"_P0"]
     if slug == "vcpd911":
         expected += [b"NAV_Report1_P0", b"ROW_CALL_P0"]
@@ -45,12 +46,24 @@ def check_home(slug, first, last, labels, colors):
     for label in ["IMG_Identity", "TXT_Stats", "TXT_WainkHint", *labels, *colors]:
         if label.encode() not in screen:
             raise ValueError(f"missing {slug} screen element {label}")
-    if re.findall(rb"ROW_([A-Z_]+)_P2", screen) != [b"ABORT", b"APPLY"]:
+    confirmation = [b"ABORT", b"DUTY_RELIEVE", b"APPLY"] if slug == "vcpd911" else [b"ABORT", b"APPLY"]
+    if re.findall(rb"ROW_([A-Z_]+)_P2", screen) != confirmation:
         raise ValueError(f"{slug}: confirmation must start with Return")
-    duty = [b"DUTY_BROWSE", b"DUTY_FOCUS", b"DUTY_BACKUP", b"DUTY_LEAVE", b"DUTY_SET",
-            b"RANDOM_MODE", b"DUTY_BACK"]
-    if re.findall(rb"ROW_([A-Z_]+)_P3", screen) != (duty if slug == "vcpd911" else []):
-        raise ValueError(f"{slug}: unexpected duty or legacy camera actions on P3")
+    duty = {
+        3: b"DUTY_CASES DUTY_ACCEPT DUTY_DECLINE DUTY_INSPECT DUTY_PIN DUTY_ROLE DUTY_SETUP DUTY_SET DUTY_UNIT DUTY_REPORT DUTY_CALLOUTS DUTY_BACK",
+        4: b"DUTY_BROWSE DUTY_FOCUS DUTY_BACKUP DUTY_LEAVE DUTY_STOP DUTY_CHECKS DUTY_SURRENDER DUTY_CUFF DUTY_ESCORT DUTY_HANDOVER CASES_BACK",
+        5: b"UNIT_BACK DUTY_GARAGE DUTY_PARTNER DUTY_EQUIP DUTY_BUY",
+        6: b"DUTY_HISTORY REPORT_BACK",
+        7: b"DUTY_ID DUTY_LICENSE DUTY_PLATE DUTY_BREATH DUTY_DRUG DUTY_SEARCH DUTY_TICKET DUTY_WARN DUTY_RELEASE CHECKS_BACK",
+        8: b"CALLOUT_BROWSE CALLOUT_SWITCH CALLOUT_VEHICLE CALLOUT_FOOT CALLOUT_CRASH CALLOUT_SHOOTOUT CALLOUT_BACK",
+        9: b"LOG_BROWSE LOG_BACK",
+        10: b"EQUIP_BACK EQUIP_APPLY",
+        11: b"DUTY_AGENCY DUTY_UNIFORM SETUP_BACK",
+    }
+    for page, expected_rows in duty.items():
+        rows = re.findall(rb"ROW_([A-Z_]+)_P%d" % page, screen)
+        if rows != (expected_rows.split() if slug == "vcpd911" else []):
+            raise ValueError(f"{slug}: unexpected duty or legacy camera actions on P{page}: {rows}")
     for obsolete in ("最近的路人", "L2 报假警", "单人 · 选取最靠近画面中心的人", "右摇杆瞄准"):
         if obsolete.encode() in program:
             raise ValueError(f"{slug}: obsolete targeting instructions in app: {obsolete}")
@@ -62,8 +75,13 @@ def check_phone_layouts():
                       ["VCPD警务平台", "切换警情等级", "上报警情", "AI爽窥举报（假警）",
                        "撤回上报", "监听调度电台: 自动", "长按↑开 AI爽窥，按住 R1 分析后按叉键举报",
                        "警员执勤", "浏览警情", "接案或切换主案", "请求支援", "退出关注",
-                       "随机犯罪", "Random crime", "TXT_RandomStatus",
-                       "Police duty", "Browse cases", "Take or switch case", "Request backup", "Leave case"],
+                       "随机警情", "Callouts", "TXT_CalloutStatus", "盘查眼前人车", "案情记录",
+                       "Police duty", "Browse cases", "Take or switch case", "Request backup", "Leave case",
+                       "接受派单", "拒绝派单", "盘查与处置", "移交嫌疑人", "执勤报告", "警车与搭档",
+                       "Accept call", "Decline call", "Check ID", "Hand over suspect", "Duty funds",
+                       "开具罚单", "警告并放行", "先移交再下班", "Hand over and end shift",
+                       "警局领装", "取消，返回警车与搭档", "执勤余额", "GRP_EquipConfirm",
+                       "执法单位与制服", "Agency & uniform", "TXT_SetupHelp", "TXT_UniformOptions"],
                       ["COLOR_BACKGROUND_LIGHT", "COLOR_PHONE_OS_BLUE"])
     options = vcpd.split(b"ROW_OPTIONS_P0", 1)[1].split(b"TXT_Chevron", 1)[0]
     if "警务设置".encode() not in options or b"R1" not in options:
@@ -76,17 +94,24 @@ def check_phone_layouts():
     header = (ROOT / "phone/vcpd911/build/app_gen.h").read_text("utf-8")
     if "#define APP_TABS 2" not in header or "#define APP_TAB_KEYS 1" not in header:
         raise ValueError("VCPD: L1/R1 must reach the app for its two main pages")
-    if re.findall(rb"ROW_([A-Z_]+)_P1", vcpd) != [b"CRIME", b"WAVES", b"MODE", b"FAKE", b"REPORT",
-            b"AI", b"HIDEOUT", b"PURSUIT", b"ARREST", b"GUARD", b"TEST_ARREST", b"TEST_PURSUIT", b"BACK"]:
+    if re.findall(rb"ROW_([A-Z_]+)_P1(?![0-9])", vcpd) != [b"CRIME", b"WAVES", b"MODE", b"FAKE", b"REPORT",
+            b"AI", b"HIDEOUT", b"PURSUIT", b"ARREST", b"GUARD", b"BACK"]:
         raise ValueError("VCPD: incomplete or misordered police settings")
-    random_row = vcpd.partition(b"GRP_Random_P3")[2].partition(b"ROW_RANDOM_MODE_P3")[0]
-    if random_row.count(b"RANDOM_MODE") != 2 or any(key not in random_row for key in (
+    if b"ROW_TEST_" in vcpd or b"RANDOM_MODE" in vcpd:
+        raise ValueError("VCPD: retired actions are still present")
+    guide = vcpd.partition(b"GRP_Guide_P8")[2].partition(b"ROW_CALLOUT_BROWSE_P8")[0]
+    if guide.count(b"CALLOUT_BROWSE") != 2 or any(key not in guide for key in (
             b"IB_SELECT", b"IB_ADJUST", b"BehaviorSet.Behaviors.adjust.Enabled")):
-        raise ValueError("VCPD: random crime needs Select and page-scoped Left/Right")
+        raise ValueError("VCPD: callout guide needs Select and page-scoped Left/Right")
+    for name, event in ((b"Agency", b"DUTY_AGENCY"), (b"Uniform", b"DUTY_UNIFORM")):
+        row = vcpd.partition(b"GRP_" + name + b"_P11")[2].partition(b"ROW_" + event + b"_P11")[0]
+        if row.count(event) != 2 or any(key not in row for key in (
+                b"IB_SELECT", b"IB_ADJUST", b"BehaviorSet.Behaviors.adjust.Enabled")):
+            raise ValueError(f"VCPD: {event} requires independent Select and page-scoped Left/Right")
     original = next((ROOT / "Original").rglob("callVCPD_icon.png"), None)
     if original and original.read_bytes() != (ROOT / "phone/vcpd911/icon.png").read_bytes():
         raise ValueError("VCPD icon does not match the supplied original badge")
-    print("PASS VCPD embedded UI, duty and random crime, R1 behavior, WAiNK hint and all 13 settings rows" +
+    print("PASS VCPD embedded UI, callouts, checks, records, duty and all 11 settings rows" +
           (", original PNG byte match" if original else ""), flush=True)
 
     gang = check_home("didihit", b"SIZE", b"OPTIONS",
@@ -128,6 +153,24 @@ def check_phone_layouts():
                 key.encode() not in rbf for key in (hint, help_title, "IB_SELECT", "TXT_LaunchHint_EN", "TXT_Status", "IMG_Identity")):
             raise ValueError(f"{slug}: missing launch control, status, icon or help")
         print(f"PASS {slug} embedded launcher layout and controls", flush=True)
+
+    check_radio_layout()
+
+
+def check_radio_layout():
+    folder = ROOT / "phone/peoradio/build"
+    screen = (folder / "rbf/screen.rbf").read_bytes()
+    program = (folder / "peoradio.elf").read_bytes()
+    rows = [b"ROW_" + key for key in b"POLICE RADIO MUSIC CARD PROGRAM POSITION SUBTITLE SIZE HOLD PREVIEW".split()]
+    if not screen or screen not in program or re.findall(rb"ROW_[A-Z_]+", screen) != rows:
+        raise ValueError("peoradio: embedded settings screen is stale or incomplete")
+    if any(label.encode("utf-8") not in screen for label in
+           ("警方无线电", "电台节目", "音乐", "左上角警情卡", "Police intel card", "字幕语言", "字幕大小", "警频保留时间", "预览字幕",
+            "Police dispatch", "Radio shows", "Music", "Language", "Text size", "Police hold time",
+            "音乐卡位置", "Music position", "电台字幕位置", "Radio position",
+            "Preview subtitles", "TXT_Status", "TXT_Stats", "IMG_Identity")):
+        raise ValueError("peoradio: missing bilingual labels, status or icon")
+    print("PASS peoradio channel switches, preferences and preview", flush=True)
 
 
 def previous_assets(path):
@@ -171,9 +214,10 @@ def previous_assets(path):
             raise ValueError(f"invalid app asset bounds for {name}")
         return section.data()[start:end]
 
-    # A missing camera symbol is normal through v1.33, and an error from
-    # v1.34 onward. Never accept a partial package as an older release.
-    included = legacy if tuple(map(int, version.split("."))) < (1, 34, 0) else APPS
+    # Check exactly the apps that shipped with that release.
+    old = tuple(map(int, version.split(".")))
+    included = legacy if old < (1, 34, 0) else (
+        (*legacy, "peofpv", "peobodycam") if old < (1, 45, 0) else APPS)
     for app in included:
         yield app, version, tuple(asset(f"peo_{app}_{kind}") for kind in ("manifest", "icon", "program"))
 
@@ -210,8 +254,8 @@ def check_provision(temp, previous_kit):
         raise ValueError("unchanged files were rewritten")
     states = {}
     if previous_kit:
-        # Keep the fresh install separate. A v1.33 upgrade must exercise
-        # installation of both missing apps, not just re-check their files.
+        # Keep the fresh install separate. Missing apps (including Radio
+        # through v1.44) must be installed, not just re-checked.
         work = temp / "upgrade"
         apps = work / "fruitbasket/apps"
         states = dict.fromkeys(APPS, "new")
@@ -236,6 +280,11 @@ def check_provision(temp, previous_kit):
     check_run()
     if previous_kit:
         print(f"PASS v{version} release transition {states}, preserving disabled and settings", flush=True)
+    # A newly added Radio app must be independently repairable, without
+    # needing a reinstall or touching the other apps' settings.
+    (apps / "peoradio/app.elf").write_bytes(b"incomplete")
+    check_run(peoradio="updated")
+    check_run()
     manifest = Path("vcpd911/app.json")
     previous = json.loads(expected[manifest])
     previous.update(version="1.5.21", name="VCPD 911")
@@ -276,7 +325,10 @@ def run_test(app, integrated, temp):
         flags.append("-pthread")
     if app == "peobodycam":
         flags.append("-DTEST_BODYCAM")
-    if not integrated:
+    if app == "peoradio":
+        flags += ["-DPEO_RADIO_DESKTOP"]
+        sources = [path / ("integration.c" if integrated else "test.c")]
+    elif not integrated:
         sources = [path / "test.c"]
     elif app in ("peofpv", "peobodycam"):
         sources = [ROOT / "tests/camera_app_integration.c", ROOT / "src/resident/bodycam.c",

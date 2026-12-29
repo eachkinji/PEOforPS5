@@ -28,13 +28,16 @@
 #include "config_ini.h"
 #include "web_ui.h"
 #include "phone_files.h"
+#include "../radio/radio_service.h"
 #include "phone_input.h"
 #include "phone_bundle.h"
+#include "hud_packs.h"
 #include "rollback.h"
 #include "scanner_pref.h"
 #include "script_sample.h"
 
 #define PEO_DATA_DIR       "/data/peo"
+#define PEO_ASSET_DIR      PEO_DATA_DIR "/assets"
 #define PEO_INI_PATH       "/data/peo/peo.ini"
 #define PEO_LOCK_PATH      "/data/peo/loader.lock"
 #define PEO_LOADER_LOG     "/data/peo/loader.log"
@@ -295,6 +298,9 @@ int main(void) {
 
     g_log_fp = fopen(PEO_LOADER_LOG, "w");
     host_logf("=== PEO %s PS5 (PPSA38500 01.002.001) 启动 ===", PEO_VERSION_STR);
+    PeoPackReport packs = peo_packs_install(PEO_ASSET_DIR);
+    host_logf("[HUD] 资源包安装或修复 %u，复用 %u，失败 %u", packs.installed,
+              packs.unchanged, packs.failed);
 
     PeoConfig cfg;
     PeoHostSettings host_cfg;
@@ -520,6 +526,7 @@ int main(void) {
     init_ctrl->c4a_threat_entry    = img.c4a_threat_va;
     init_ctrl->trampoline_va       = tramp_va;
     init_ctrl->cfg                 = cfg;
+    peo_phone_load_career(&init_ctrl->career);
     init_ctrl->gfx_cleanup_done    = !draw_phone;
 
     /* 7. 按配置打上 CTaskArrestPed 三处原生逮捕补丁 */
@@ -702,8 +709,13 @@ int main(void) {
     web_ctx.ctrl_va   = ctrl_va;
     web_ctx.port      = host_cfg.web_port;
 
+    static PeoPackReader pack_reader;
+    static PeoHudUpdate display;
+    uint32_t last_caption = 0, last_sheet_part = 0;
     if (phone_apps) {
         peo_phone_files_init();
+        RadioSession radio = {&dbg, &dbg_lock, &g_stop_req};
+        if (!radio_service_start(radio)) host_logf("[Radio] 字幕服务未启动，其他应用照常运行");
         host_logf("已启用 FruitBasket 本机通信，关闭独立版手机绘制");
     }
 
@@ -740,7 +752,19 @@ int main(void) {
             break;
         }
         pump_resident_log(&dbg, ctrl_va, &dbg_lock, res_log_fp, &host_read_pos);
-        if (phone_apps) peo_phone_files_poll(peo_phone_submit, peo_phone_snapshot, &web_ctx);
+        if (phone_apps)
+            peo_phone_files_poll(peo_phone_submit, peo_phone_snapshot, &web_ctx);
+        int caption = phone_apps && radio_service_poll(&web_ctx.radio, last_caption, &display.captions);
+        uint32_t ticket = peo_hud_request(&web_ctx);
+        display.asset.begin = 0;
+        if (ticket && ticket != last_sheet_part) {
+            int source = peo_pack_reply(&pack_reader, PEO_ASSET_DIR, ticket, &display.asset);
+            if (source == 2) host_logf("[HUD] 第 %u 页使用内置备份", peo_asset_page(ticket));
+        }
+        if ((caption || display.asset.begin) && peo_hud_publish(&web_ctx, &display)) {
+            last_caption = display.captions.serial;
+            if (display.asset.begin) last_sheet_part = ticket;
+        }
         if (++scanner_ticks >= 20) {
             scanner_ticks = 0;
             pump_telemetry(&dbg, ctrl_va, &dbg_lock, &scanner_pref, &sample);
@@ -755,7 +779,10 @@ int main(void) {
     /* 11. 优雅卸载与完整回滚 */
     host_logf("开始执行安全卸载与代码回滚...");
     __atomic_store_n(&g_stop_req, 1, __ATOMIC_RELEASE);
-    if (phone_apps) peo_phone_files_stop();
+    if (phone_apps) {
+        radio_service_stop();
+        peo_phone_files_stop();
+    }
     if (web_started) {
         peo_web_stop();
         pthread_join(web_tid, NULL);

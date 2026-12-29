@@ -37,6 +37,9 @@ int ps5dbg_read(Ps5DbgClient *client, uint64_t addr, void *buf, uint32_t n) {
 int ps5dbg_write(Ps5DbgClient *client, uint64_t addr, const void *buf, uint32_t n) {
     assert(locked);
     assert((addr == offsetof(PeoControlPage, cmd_type) && n == sizeof(WebRequest)) ||
+           (addr == offsetof(PeoControlPage, hud) &&
+            (n == sizeof(PeoRadioFrame) || n == sizeof(PeoHudUpdate))) ||
+           (addr == offsetof(PeoControlPage, captions_end) && n == 4) ||
            (addr == offsetof(PeoControlPage, expired_phone_seq) && n == 4) ||
            (addr == offsetof(PeoControlPage, cmd_seq) && n == 4));
     if (++writes == fail_write) return -1;
@@ -208,11 +211,45 @@ static void test_phone_ipc(void) {
     assert(!peo_phone_snapshot(&state, &ctx) && peo_phone_submit(PH_CANCEL, 0, &ctx) == 503);
 }
 
+static void test_display_updates(void) {
+    PeoWebContext ctx = {.stop_flag = &stop};
+    static PeoHudUpdate next;
+    reset_page();
+    /* The HUD also works without an active phone or radio session. */
+    page.tel.hud_ticket = 256;
+    for (unsigned i=0; i<5; ++i) assert(!peo_hud_request(&ctx));
+    assert(peo_hud_request(&ctx) == 256);
+    next.asset.begin = 256;
+    next.asset.words[0] = 0x20534444;
+    assert(!peo_hud_publish(&ctx, &next) && !writes);
+    next.asset.end = 256;
+    assert(peo_hud_publish(&ctx, &next) && !page.captions_end);
+    assert(page.hud.asset.begin == 256 && page.hud.asset.end == 256);
+    page.tel.hud_ticket = 257;
+    assert(peo_hud_request(&ctx) == 257 && !peo_hud_publish(&ctx, &next));
+    next.asset.begin = 0;
+    next.asset.words[0] = 0;
+    next.captions.serial = 5;
+    assert(peo_hud_publish(&ctx, &next));
+    assert(page.hud.asset.words[0] == 0x20534444 && page.hud.asset.end == 256);
+    assert(page.captions_end == 5 && page.hud.captions.serial == 5);
+    next.asset.begin = next.asset.end = 257;
+    next.captions.serial = 6;
+    assert(peo_hud_publish(&ctx, &next) && page.hud.asset.end == 257 && page.captions_end == 6);
+    page.tel.hud_ticket = 258 | (PEO_ASSET_RADIO << 2);
+    assert(peo_hud_request(&ctx) == page.tel.hud_ticket);
+    page.tel.hud_ticket = 259 | (PEO_ASSET_RADIO << 2);
+    assert(!peo_hud_request(&ctx));
+    assert(!locked);
+    printf("PASS independent HUD pages and caption refresh, control page %zu bytes\n", sizeof(page));
+}
+
 int main(void) {
     test_config();
     test_http();
     test_commands();
     test_phone_ipc();
+    test_display_updates();
     puts("Web configuration, auth, validation, single-field updates and IPC acknowledgements passed");
     return 0;
 }

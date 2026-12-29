@@ -69,15 +69,21 @@ static int group_still_matches(const PeoPedSnap *p, uint8_t faction) {
 }
 
 /* 每人每次警力采样只查询一次。旧场号不得跟随同一人换到另一案。 */
-uint32_t crime_group_scene(const PeoPedSnap *p) {
+uint32_t crime_group_radio(const PeoPedSnap *p, uint8_t *faction) {
+    if (faction) *faction = 0;
     if (!p || !p->wanted_level || !g_group.count) return 0;
     for (int i = 0; i < g_group.count; ++i) {
         const GroupMember *m = &g_group.members[g_group.bank][i];
         if (m->id.incident == p->incident_id && group_original(&m->id, p) &&
-            group_still_matches(p, m->faction)) return m->scene;
+            group_still_matches(p, m->faction)) {
+            if (faction) *faction = (uint8_t)peo_gang_faction_id(m->faction);
+            return m->scene;
+        }
     }
     return 0;
 }
+
+uint32_t crime_group_scene(const PeoPedSnap *p) { return crime_group_radio(p, NULL); }
 
 static int group_candidate(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
     return p->slot && p->ptr && p->ptr != ctx->player_ptr &&

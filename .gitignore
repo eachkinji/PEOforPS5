@@ -49,6 +49,11 @@ logs/
 !/docs/THIRD_PARTY.md
 !/docs/FrostFlash-LICENSE.txt
 !/docs/FruitBasket-LICENSE.txt
+!/docs/licenses/
+/docs/licenses/*
+!/docs/licenses/NotoSansSC-OFL.txt
+!/docs/licenses/SourceHanSansSC-OFL.txt
+!/docs/licenses/RobotoCondensed-Apache-2.0.txt
 !/docs/assets/
 /docs/assets/*
 !/docs/assets/peo-for-ps5.svg

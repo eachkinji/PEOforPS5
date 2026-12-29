@@ -21,6 +21,22 @@ static PeoPedSnap *patrol_setup(void) {
 }
 
 static void test_patrol_progress_cases(void) {
+    PeoPedSnap *sample = patrol_setup();
+    assert(patrol_progress_native_case(&frame, sample) == -1);
+    patrol_sample_after(0);
+    assert(patrol_progress_native_case(&frame, sample) == 0);
+    PeoPedSnap reused = *sample;
+    ++reused.ref.hi;
+    assert(patrol_progress_native_case(&frame, &reused) == -1);
+    reused = *sample;
+    ++reused.incident_id;
+    assert(patrol_progress_native_case(&frame, &reused) == -1);
+    frame.now_ms += 501;
+    assert(patrol_progress_native_case(&frame, sample) == -1);
+    entities[2].native_case = 0;
+    patrol_sample_after(0);
+    assert(patrol_progress_native_case(&frame, sample) == -1);
+
     /* Five suspects in a single incident can only initiate one request.
      * Distinct LAW ids remain independent when they do not share a scene. */
     PeoPedSnap *p = patrol_setup();
@@ -102,7 +118,7 @@ static void test_patrol_progress_cases(void) {
     patrol_progress_requested(&frame, p);
     driver->pos.y = 59.f;
     patrol_sample_after(500);
-    assert(patrol_read_stats(2)->closing == 1 && !patrol_read_stats(2)->stalled);
+    assert(patrol_read_stats(2)->closing == 1 && !patrol_read_stats(2)->stalled && !window->waiting);
     driver->pos.y = 18.f;
     patrol_sample_after(500);
     assert(patrol_read_stats(2)->arrived == 1);
@@ -121,6 +137,27 @@ static void test_patrol_progress_cases(void) {
     patrol_sample_after(500);
     assert(patrol_progress_allow(&frame, p)); /* verified response, then lost support */
     assert(!tasks && !drives && !reports && !raises && !clears && !position_updates);
+
+    /* A real response that never reached 25 m may stall later. Only a
+     * verified approach opens the retry window, with both timers intact. */
+    p = patrol_setup();
+    driver = add(3, 100.f, 1);
+    driver->in_vehicle = 1;
+    driver->incident_id = p->incident_id;
+    entities[3].vehicle = car;
+    seated = driver->ref;
+    patrol_sample_after(0);
+    patrol_progress_requested(&frame, p);
+    driver->pos.y = 80.f;
+    patrol_sample_after(500);
+    assert(patrol_read_stats(2)->driver_closing && !patrol_read_stats(2)->arrived);
+    patrol_sample_after(29000);
+    assert(!patrol_progress_allow(&frame, p));
+    patrol_sample_after(500);
+    assert(patrol_progress_allow(&frame, p));
+    patrol_progress_requested(&frame, p);
+    patrol_sample_after(60000);
+    assert(!patrol_progress_allow(&frame, p)); /* no new motion */
 
     /* A new actor, a new pool generation, or a player change gets a fresh
      * observation window. Unrelated combat and stale snapshots never count. */

@@ -37,11 +37,12 @@ static void test_duty_witness_cases(void) {
     tick(100);
     assert(entities[2].stars == 3 && reports == 1 && dispatches[2] == 1);
     assert(peo_law_case_owned(p->ref, 702) && !find_case(p->ref)->arrest_request);
+    float last_y = find_case(p->ref)->last_seen_pos.y;
     frame.player_on_duty = 0;
     p->pos.y = 90.f;
     tick(500);
-    assert(peo_law_sight_source(&frame, p) == PEO_SIGHT_PLAYER);
-    assert(find_case(p->ref)->last_seen_pos.y == 90.f && reports == 1 && dispatches[2] == 1);
+    assert(peo_law_sight_source(&frame, p) != PEO_SIGHT_PLAYER);
+    assert(find_case(p->ref)->last_seen_pos.y == last_y && reports == 1 && dispatches[2] == 1);
     assert(!tasks && !drives);
 
     enum { OFF_DUTY, OFF_SCREEN, WALL, TOO_FAR, NO_AI, NO_DIRECT, WANTED_PLAYER,

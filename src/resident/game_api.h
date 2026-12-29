@@ -71,6 +71,7 @@ typedef struct PeoFrameCtx {
     uint8_t      player_wanted_level;
     uint8_t      mission_suspended;
     uint8_t      player_on_duty;         /* 当轮玩家警员身份，绝不作为 AI 警员分配 */
+    uint8_t      duty_agency;
     uint32_t     active_incidents;
     int          ped_count;
     int          cop_count;
@@ -84,6 +85,7 @@ typedef struct PeoFrameCtx {
     /* 只读警员中的阵亡者仅供执法记录仪切换，绝不投递给目击和接敌逻辑。 */
     const PeoPedSnap *fallen_cops;
     int          fallen_cop_count;
+    PeoEntityRef duty_threat, duty_car, duty_buddy; /* player duty only, not autonomous units */
 } PeoFrameCtx;
 
 /* 全局共享逮捕会话协调（供 PoliceAiFix / PursuitDispatch / ArrestNPC 互通） */
@@ -199,6 +201,8 @@ typedef struct PeoCameraVehicle {
 int peo_camera_vehicles(PeoVec3 center, PeoCameraVehicle *out, int capacity);
 int peo_camera_vehicle_current(const PeoCameraVehicle *v);
 uint64_t     peo_pick_loaded_civilian_model(const PeoFrameCtx *ctx);
+#define PEO_DUTY_BUDDY_TAG 7U
+#define PEO_UNIFORM_TAG 8U
 void         peo_async_ped_cancel(PeoAsyncPedSpawn *req);
 /* 1 受理，0 已有请求或全局冷却，-1 参数或世界状态无效 */
 int          peo_async_ped_start(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx,
@@ -268,6 +272,7 @@ int          peo_speech_play_ped_any(PeoEntityRef ped, const uint32_t *contexts,
 int          peo_speech_play_remote_forced(PeoVec3 pos, uint32_t voice_hash,
                                            uint32_t context_hash, uint32_t params_hash);
 int          peo_speech_is_ped_playing(PeoEntityRef ped);
+uint32_t     peo_active_speech_context(PeoEntityRef ped);
 void         peo_speech_stop_ped(PeoEntityRef ped);
 
 int          peo_mobile_begin_call(PeoEntityRef ped);
@@ -308,6 +313,7 @@ int          peo_model_is_ped(uint64_t key);
 int          peo_ped_has_weapon(PeoEntityRef ped, uint32_t weapon_hash);
 void         peo_weapon_select(PeoEntityRef ped, uint32_t weapon_hash);
 void         peo_weapon_give_basic_loadout(PeoEntityRef ped);
+int          peo_weapon_give_finite(PeoEntityRef ped, uint32_t weapon_hash, int ammo);
 int          peo_weapon_give_to_ped(PeoEntityRef ped, uint32_t weapon_hash, int ammo);
 void         peo_ped_set_accuracy(PeoEntityRef ped, int acc);
 void         peo_ped_set_armour(PeoEntityRef ped, int armour);
@@ -335,6 +341,9 @@ PeoVec3      peo_ent_coords(PeoEntityRef ref);
 float        peo_ent_heading(PeoEntityRef ref);
 float        peo_ent_speed(PeoEntityRef ref);
 uint64_t     peo_ent_model(PeoEntityRef ref);
+/* Snapshot of the current wearables, never pointers into a streamed look. */
+typedef struct { uint64_t item_variant; uint32_t category; } PeoWearable;
+int          peo_worn_items(PeoEntityRef ref, PeoWearable *items, unsigned capacity);
 int32_t      peo_ent_interior(PeoEntityRef ref);
 int          peo_ent_has_los(PeoEntityRef a, PeoEntityRef b);
 int          peo_ent_damaged_by(PeoEntityRef victim, PeoEntityRef attacker);
@@ -374,6 +383,7 @@ int          peo_ped_was_knocked_out(PeoEntityRef ref);
 int          peo_ped_is_fatally_injured(PeoEntityRef ref);
 int          peo_ped_is_in_any_vehicle(PeoEntityRef ref);
 PeoEntityRef peo_ped_get_vehicle(PeoEntityRef ref);
+PeoRadioTuning peo_car_radio(PeoEntityRef player);
 PeoEntityRef peo_ped_get_melee_target(PeoEntityRef ref);
 int          peo_ped_is_armed(PeoEntityRef ref, int flags);
 int          peo_ped_is_cuffed(PeoEntityRef ref);

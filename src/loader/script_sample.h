@@ -18,11 +18,11 @@ typedef struct PeoScriptSample {
 static inline const char *peo_stage_name(unsigned stage) {
     static const char *const names[] = {
         "idle", "hud", "snapshot", "law", "world", "phone", "gang", "arrest",
-        "police", "ambient", "crime", "map", "pursuit", "status", "shutdown",
+        "police", "callouts", "crime", "map", "pursuit", "status", "shutdown",
         "contacts", "traffic", "witness", "report",
         "witness_scan", "witness_check", "witness_case", "intercept",
         "witness_pick", "witness_los", "witness_safe", "officer_report",
-        "witness_damage", "witness_nearby", "witness_space", "cop_los", "witness_facing", "fpv", "bodycam"
+        "witness_damage", "witness_nearby", "witness_space", "cop_los", "witness_facing", "fpv", "bodycam", "duty"
     };
     _Static_assert(sizeof(names) / sizeof(*names) == PEO_STAGE_COUNT, "script stage names");
     return stage < PEO_STAGE_COUNT ? names[stage] : "unknown";

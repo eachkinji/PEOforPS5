@@ -5,6 +5,7 @@
 #include "mod_arrest.h"
 #include "mod_callvcpd.h"
 #include "mod_gang_hit.h"
+#include "mod_npc_crime.h"
 #include "mod_police_ai.h"
 #include "police_assignment.h"
 #include "patrol_progress.h"
@@ -14,11 +15,12 @@
 #define LAW_IDLE_MS 45000U
 #define LAW_MAX_REPORT_MS 360000U
 #define LAW_SUBMIT_GAP_MS 250U
+#define LAW_PREPARE_RETRY_MS 500U
 #define LAW_CASES (PEO_MAX_SCANNED_PEDS + 16)
 
 typedef struct LawCase {
     PeoEntityRef ref;
-    uint32_t incident, seen_ms, reported_ms;
+    uint32_t incident, seen_ms, reported_ms, last_sight_ms;
     LawDispatch dispatch;
     uint32_t last_active_ms, clear_ms, clear_cop_slot, renewed_ms;
     uint32_t crime, report_slot;
@@ -31,6 +33,8 @@ typedef struct LawCase {
     uint32_t pos_ms, escalation_ms;
     uint8_t escalation_stars, renewed, pending_impact, pending_gun_stars, pending_gun_assault;
     uint8_t reported, spotted, closed, wanted, clear_attempts, arrest_request, visible, manual;
+    uint8_t preparing, via_crime, confirmed_sight;
+    uint32_t prepare_ms, receipt_incident;
 } LawCase;
 
 static LawCase cases[LAW_CASES];
@@ -88,7 +92,8 @@ static LawCase *response_case(const PeoPedSnap *p) {
     if (!p || !p->slot || !p->ptr || p->is_player || p->is_cop || p->is_dead || p->is_cuffed)
         return NULL;
     LawCase *c = find_case(p->ref);
-    if (!c || !c->reported || c->closed || c->report_actor != p->ptr || c->report_slot != p->slot ||
+    if (!c || !c->reported || c->closed || (c->via_crime && !peo_law_has_incident(c->incident)) ||
+        c->report_actor != p->ptr || c->report_slot != p->slot ||
         (peo_law_has_incident(p->incident_id) && p->incident_id != c->incident)) return NULL;
     return c;
 }
@@ -99,7 +104,7 @@ int peo_law_response(const PeoPedSnap *p, PeoLawResponse *out) {
         !matches_component(peo_get_c4a(p->slot), p->ptr, c->incident)) return 0;
     uint8_t stars = p->wanted_level ? p->wanted_level : c->requested_stars;
     *out = (PeoLawResponse){.pos=c->last_seen_pos, .reported_ms=c->reported_ms, .stars=stars,
-                            .nonlethal=stars == 1 && c->arrest_request, .visible=c->visible};
+                            .nonlethal=stars == 1 && c->arrest_request, .visible=c->confirmed_sight};
     return 1;
 }
 
@@ -124,17 +129,21 @@ int peo_law_case_closed(PeoEntityRef ref, uint32_t incident) {
 }
 
 static LawCase *search_case(PeoEntityRef ref, uint32_t incident) {
-    if (!peo_law_has_incident(incident) || !peo_ctrl() ||
-        (peo_ctrl()->cfg.pursuit_response_mode == PEO_RESPONSE_LEGACY &&
-         !peo_ctrl()->cfg.law_last_seen_search))
-        return NULL;
+    if (!peo_law_has_incident(incident) || !peo_ctrl()) return NULL;
     LawCase *c = find_case(ref);
     return c && c->reported && !c->closed && c->incident == incident ? c : NULL;
 }
 
+/* Legacy response settings only affect the decision to request backup.
+ * Neither the map nor police routes can use them to reveal a position. */
+static int legacy_backup_anywhere(void) {
+    const PeoConfig *cfg = &peo_ctrl()->cfg;
+    return cfg->pursuit_response_mode == PEO_RESPONSE_LEGACY && !cfg->law_last_seen_search;
+}
+
 int peo_law_searching(PeoEntityRef ref, uint32_t incident) {
     LawCase *c = search_case(ref, incident);
-    return c && !c->visible;
+    return c && !c->confirmed_sight;
 }
 
 PeoVec3 peo_law_search_center(const PeoPedSnap *p) {
@@ -157,7 +166,8 @@ void peo_law_note_sighting(const PeoPedSnap *p) {
     LawCase *c = response_case(p);
     if (!c) return;
     c->last_seen_pos = p->pos;
-    c->visible = 1;
+    c->last_sight_ms = last_world_ms;
+    c->visible = c->confirmed_sight = 1;
 }
 
 /* 只靠距离或无遮挡不能让背对嫌犯的警员持续更新地图。枪声可另行引起注意。 */
@@ -200,9 +210,9 @@ int peo_law_cop_nearby(const PeoFrameCtx *ctx, const PeoPedSnap *p, float radius
     return officers_in_sight(ctx, p->ref, p->pos, radius, NEARBY, 1);
 }
 
-/* 仅用于已立案通缉的嫌犯：只要仍在玩家视野内就保持目击，不用于立案前自动报警。 */
+/* 旁观者的镜头不能向警方连续提供定位。只采信在勤玩家的直接目击。 */
 static int player_sees_wanted(const PeoFrameCtx *ctx, PeoEntityRef ref) {
-    if (!ctx || !ctx->player_valid || ctx->mission_suspended ||
+    if (!ctx || !ctx->player_valid || !ctx->player_on_duty || ctx->player_wanted_level || ctx->mission_suspended ||
         !peo_ref_valid(ctx->player_ref) || peo_ent_is_dead(ctx->player_ref))
         return 0;
     return peo_ent_on_screen(ref) && peo_ent_has_los(ctx->player_ref, ref);
@@ -219,6 +229,14 @@ PeoPoliceSight peo_law_sight_source(const PeoFrameCtx *ctx, const PeoPedSnap *p)
         return PEO_SIGHT_NEAR;
     if (peo_law_witnessed_now(p)) return PEO_SIGHT_DIRECT;
     return PEO_SIGHT_NONE;
+}
+
+/* The native spotted flag can outlive actual line of sight. Preserve the
+ * engine's pursuit state, but never infer a fresh position from it alone. */
+int peo_law_position_witnessed(const PeoFrameCtx *ctx, const PeoPedSnap *p, PeoPoliceSight sight) {
+    return sight == PEO_SIGHT_DIRECT || sight == PEO_SIGHT_NEAR || sight == PEO_SIGHT_PLAYER ||
+           (sight == PEO_SIGHT_NATIVE && (peo_law_witnessed_now(p) ||
+            peo_law_cop_nearby(ctx, p, peo_ctrl()->cfg.ai_gun_witness_radius)));
 }
 
 /* 快照缺样仍须核对原人、槽位、组件及案号。玩家目击与快照内优先级相同。 */
@@ -244,7 +262,7 @@ int peo_law_police_sight(const PeoFrameCtx *ctx, PeoEntityRef ref, uint32_t inci
         !peo_law_same_target(ref, p->ptr, p->slot) ||
         !matches_component(peo_get_c4a(p->slot), p->ptr, incident)) return 0;
     LawCase *c = search_case(ref, incident);
-    return c ? c->visible : peo_law_sight_source(ctx, p) != PEO_SIGHT_NONE;
+    return c && !legacy_backup_anywhere() ? c->visible : peo_law_sight_source(ctx, p) != PEO_SIGHT_NONE;
 }
 
 /* 阶梯升到五星默认需要 415 秒。确认在逃或玩家亲眼看着原案嫌犯时，
@@ -334,6 +352,9 @@ static void expire_unbound_report(LawCase *c, uint32_t now) {
         peo_logf("[Law] suspect_unconfirmed slot=0x%X crime=0x%X manual=%u issued=%u age=%u last=%s",
                  c->report_slot, c->crime, (unsigned)c->manual, (unsigned)c->dispatch.issued,
                  now - c->reported_ms, c->receipt_check ? c->receipt_check : "not_checked");
+        if (!c->manual && !c->wanted && !c->dispatch.issued && !c->dispatch.acknowledged &&
+            c->receipt_native < 0)
+            mod_npc_crime_unconfirmed(c->ref, c->report_slot, c->reported_ms);
         c->reported = c->arrest_request = c->wanted = c->closed = c->manual = 0;
         c->pending_impact = c->pending_gun_stars = c->pending_gun_assault = 0;
     }
@@ -431,15 +452,26 @@ void peo_law_frame_begin(const PeoFrameCtx *ctx) {
         expire_unbound_report(c, ctx->now_ms);
         if (c->reported && !c->closed) c->last_active_ms += pause_ms;
         const PeoPedSnap *p = snapshot(ctx, c->ref);
+        /* A failed preparation owns no case. Discard this short-lived retry
+         * marker on a change of identity, a real case or an expired report. */
+        if (c->preparing) {
+            if (ctx->now_ms - c->prepare_ms > LAW_REPORT_WAIT_MS ||
+                (p && (p->ptr != c->report_actor || p->slot != c->report_slot ||
+                       p->wanted_level || peo_law_has_incident(p->incident_id) ||
+                       !peo_law_eligible(p))))
+                peo_memset(c, 0, sizeof(*c));
+            continue;
+        }
         if (!p) {
             if (c->reported && !peo_law_has_incident(c->incident)) c->receipt_check = "no_snapshot";
             /* 超出快照容量时检查原生目击或玩家视野目击。 */
             PeoPoliceSight sight = PEO_SIGHT_NONE;
             if (c->reported && !c->closed && peo_law_has_incident(c->incident))
                 sight = sight_without_snapshot(ctx, c->ref, c->incident, c);
-            if (sight != PEO_SIGHT_NONE) {
+            c->confirmed_sight = sight == PEO_SIGHT_PLAYER;
+            if (c->confirmed_sight) {
                 c->last_seen_pos = peo_ent_coords(c->ref);
-                c->last_active_ms = ctx->now_ms;
+                c->last_sight_ms = c->last_active_ms = ctx->now_ms;
                 if (sight == PEO_SIGHT_PLAYER) renew_observed_case(c, ctx->now_ms);
             }
             c->visible = sight != PEO_SIGHT_NONE;
@@ -477,12 +509,12 @@ void peo_law_frame_begin(const PeoFrameCtx *ctx) {
             (!peo_law_same_target(p->ref, p->ptr, p->slot) ||
              !matches_component(peo_get_c4a(p->slot), p->ptr, c->incident))) {
             /* 短暂漏样只冻结本案，不替新主体清案或刷新目击。 */
-            c->visible = 0;
+            c->visible = c->confirmed_sight = 0;
             continue;
         }
         if (pending && (!original_actor(c, p->ptr, p->slot) || !peo_ped_snapshot_current(p))) {
             /* 缺少回执时也不能用换代角色的星级、目击或 LAW 编号推进旧案。 */
-            c->visible = 0;
+            c->visible = c->confirmed_sight = 0;
             c->receipt_check = "identity_changed";
             if (peo_law_has_incident(p->incident_id)) peo_memset(c, 0, sizeof(*c));
             continue;
@@ -495,11 +527,48 @@ void peo_law_frame_begin(const PeoFrameCtx *ctx) {
                 continue;
             }
         }
+        if (pending && c->via_crime) {
+            /* REPORT_CRIME has no synchronous success return. A native
+             * receipt can arrive before the actor's incident handle. Never
+             * infer a warrant, a pursuit or a duty card from this call. */
+            int32_t native = peo_law_get_wanted_incident(p->ref);
+            if (native >= 0 && ctx->player_wanted_level &&
+                peo_law_get_wanted_incident(ctx->player_ref) == native) {
+                peo_memset(c, 0, sizeof(*c));
+                continue;
+            }
+            if (native >= 0) c->receipt_native = native;
+            int has_incident = peo_law_has_incident(p->incident_id);
+            if (has_incident) {
+                /* A real actor handle may precede both the star level and
+                 * the LAW number. Keep it separate until all binding checks
+                 * pass. A later different handle is never our original case. */
+                if (c->receipt_incident && c->receipt_incident != p->incident_id) {
+                    peo_logf("[Law] actor_receipt_replaced slot=0x%X", p->slot);
+                    peo_memset(c, 0, sizeof(*c));
+                    continue;
+                }
+                if (!peo_law_same_target(p->ref, p->ptr, p->slot) ||
+                    !matches_component(peo_get_c4a(p->slot), p->ptr, p->incident_id)) {
+                    c->receipt_check = "component_changed";
+                    continue;
+                }
+                c->receipt_incident = p->incident_id;
+            }
+            if (native >= 0 || has_incident || p->wanted_level) c->dispatch.acknowledged = 1;
+            if (!has_incident || !p->wanted_level) {
+                c->receipt_check = has_incident ? "actor_await_stars" :
+                                   native >= 0 ? "native_await_actor" : "native_intake";
+                continue;
+            }
+        }
         if (c->reported && !c->closed && !peo_law_has_incident(p->incident_id)) {
-            c->visible = response_case(p) && peo_law_sight_source(ctx, p) != PEO_SIGHT_NONE;
-            if (c->visible) {
+            PeoPoliceSight sight = response_case(p) ? peo_law_sight_source(ctx, p) : PEO_SIGHT_NONE;
+            c->visible = sight != PEO_SIGHT_NONE;
+            c->confirmed_sight = peo_law_position_witnessed(ctx, p, sight);
+            if (c->confirmed_sight) {
                 c->last_seen_pos = p->pos;
-                c->last_active_ms = ctx->now_ms;
+                c->last_sight_ms = c->last_active_ms = ctx->now_ms;
             }
             recover_unbound_case(ctx, p, c);
         }
@@ -582,13 +651,16 @@ PeoDirectState peo_law_direct_state(const PeoFrameCtx *ctx, PeoEntityRef ref, vo
                     peo_c4a_get_wanted_level(c4a) != 0)) return PEO_DIRECT_INVALID;
         return PEO_DIRECT_MISSING;
     }
+    const LawCase *c = find_case(ref);
+    if (c && c->preparing && c->report_actor == actor && c->report_slot == slot &&
+        ctx->now_ms - c->prepare_ms < LAW_PREPARE_RETRY_MS) return PEO_DIRECT_BUSY;
     return peo_law_submit_busy(ctx) ? PEO_DIRECT_BUSY : PEO_DIRECT_READY;
 }
 
 /* 出警请求早于世界快照。只在首报等待期内给同一人保留近身抓捕优先级。 */
 int peo_law_arrest_pending(const PeoFrameCtx *ctx, PeoEntityRef ref) {
     LawCase *c = find_case(ref);
-    return c && c->arrest_request && c->reported && !c->closed && !c->wanted &&
+    return c && c->arrest_request && c->reported && !c->closed && !c->wanted && !c->via_crime &&
            ctx->now_ms - c->reported_ms < LAW_REPORT_WAIT_MS;
 }
 
@@ -699,7 +771,7 @@ static int witness_actor_valid(const PeoFrameCtx *ctx, const PeoPedSnap *p) {
 /* 取证、挂载组件和电台更新之间都可能发生原生任务接管。复核时只使用初始身份，
  * 不保留上一次读取的组件地址。自动报案的嫌犯和路人沿用同一套角色资格。 */
 static const char *report_blocker(const PeoFrameCtx *ctx, const PeoPedSnap *expected,
-                        const PeoPedSnap *actor, int manual) {
+                        const PeoPedSnap *actor, int manual, int native_report) {
     if (!ctx->player_valid || ctx->mission_suspended || ctx->player_ptr == expected->ptr ||
         peo_ref_equal(expected->ref, ctx->player_ref) ||
         (!manual && peo_ref_equal(expected->ref, ctx->partner_ref)) ||
@@ -717,6 +789,9 @@ static const char *report_blocker(const PeoFrameCtx *ctx, const PeoPedSnap *expe
     if (peo_law_get_wanted_incident(ref) >= 0) return "native_case";
     if (!peo_ped_snapshot_current(expected)) return "actor_changed";
     void *law = peo_get_c4a(expected->slot);
+    /* Only the engine's own crime-intake route can work without a wanted
+     * component. Never write wanted state or claim an existing component. */
+    if (native_report && !law) return NULL;
     if (!peo_c4a_owned_by(law, expected->ptr)) return "component_owner";
     if (peo_c4a_get_wanted_level(law) || peo_law_has_incident(peo_c4a_get_incident_id(law)))
         return "component_busy";
@@ -729,9 +804,11 @@ static PeoLawResult report_rejected(const PeoFrameCtx *ctx, uint32_t slot, const
     return PEO_LAW_REJECTED;
 }
 
+enum LawObservation { LAW_INDIRECT, LAW_OFFICER_SIGHT, LAW_FIRE_EXCHANGE };
+
 static PeoLawResult submit_case(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                                 uint32_t crime, int stars, int nonlethal, const PeoPedSnap *witness,
-                                int police_report, int allow_manual, int accomplice) {
+                                enum LawObservation observation, int allow_manual, int accomplice) {
     if (!crime || stars < 1 || stars > 5 || peo_law_report_pending(ref)) return PEO_LAW_REJECTED;
     if (!allow_manual && peo_law_submit_busy(ctx)) return PEO_LAW_REJECTED;
     void *ped, *c4a;
@@ -754,21 +831,45 @@ static PeoLawResult submit_case(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec
         observer_slot = witness->slot;
     }
     if (!peo_ped_snapshot_current(&expected)) return report_rejected(ctx, slot, "actor_changed");
-    if (!peo_ensure_npc_law_components(ped)) return report_rejected(ctx, slot, "prepare_failed");
+    int prepared = peo_ensure_npc_law_components(ped);
     /* 准备组件期间可能换人或已立案。案号 0 也有效。 */
     if (witness && (!peo_ref_equal(observer, witness->ref) ||
                     !peo_law_same_target(observer, observer_ptr, observer_slot) ||
                     !witness_actor_valid(ctx, witness) || !actor || peo_is_gang_member_slot(observer_slot)))
         return report_rejected(ctx, slot, "witness_changed");
-    const char *blocked = report_blocker(ctx, &expected, actor, allow_manual);
+    const char *blocked = report_blocker(ctx, &expected, actor, allow_manual, !prepared);
     if (blocked) return report_rejected(ctx, slot, blocked);
+    if (!prepared) {
+        int has_law = peo_get_c4a(slot) != NULL;
+        int has_arrest = peo_get_c40(slot) != NULL;
+        const char *reason = has_law ? (has_arrest ? "prepare_unavailable" : "prepare_no_c40")
+                                    : (has_arrest ? "prepare_no_c4a" : "prepare_neither");
+        unsigned mode = peo_ctrl()->cfg.pursuit_response_mode;
+        /* Only a witnessed, personal offence. A related person, visible
+         * weapon alone, crossfire inference or a manual selection must not
+         * manufacture a crime for the native intake service. */
+        if (!actor || allow_manual || accomplice || (observation == LAW_INDIRECT && !witness) ||
+            (observation == LAW_OFFICER_SIGHT && crime == PEO_CRIME_ASSAULT_ARMED) ||
+            (has_law && has_arrest) ||
+            (mode != PEO_RESPONSE_ASSISTED && mode != PEO_RESPONSE_LEGACY))
+            return report_rejected(ctx, slot, reason);
+        if (!c->preparing || c->report_actor != ped || c->report_slot != slot ||
+            c->crime != crime || ctx->now_ms - c->prepare_ms > LAW_REPORT_WAIT_MS) {
+            *c = (LawCase){.ref=ref, .report_actor=ped, .report_slot=slot, .crime=crime,
+                           .preparing=1, .prepare_ms=ctx->now_ms};
+            if (peo_ctrl()->cfg.debug_log)
+                peo_logf("[Law] prepare_wait slot=0x%X reason=%s t=%u", slot, reason, ctx->now_ms);
+            return PEO_LAW_RETRY_PREPARE;
+        }
+        if (ctx->now_ms - c->prepare_ms < LAW_PREPARE_RETRY_MS) return PEO_LAW_RETRY_PREPARE;
+    }
     int visible = actor && (peo_law_witnessed_now(actor) || player_sees_wanted(ctx, ref));
     dispatch_radio_report(ctx, allow_manual);
     /* 任何入口都要通过最后一次核对后才登记首报、占用冷却和写星。 */
     if (witness && (!peo_ref_equal(observer, witness->ref) || observer_slot != witness->slot ||
         observer_ptr != witness->ptr || !peo_ped_snapshot_current(witness)))
         return report_rejected(ctx, slot, "witness_changed");
-    blocked = report_blocker(ctx, &expected, actor, allow_manual);
+    blocked = report_blocker(ctx, &expected, actor, allow_manual, !prepared);
     if (blocked) return report_rejected(ctx, slot, blocked);
     /* 同一实体上一份未绑定的报案可能在快照外超时。新首报不沿用旧案状态。 */
     *c = (LawCase){.ref = ref, .seen_ms = ctx->now_ms, .receipt_native = -1};
@@ -782,14 +883,21 @@ static PeoLawResult submit_case(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec
     c->arrest_request = nonlethal && stars == 1;
     c->last_pos = c->last_seen_pos = pos;
     c->position_pending = actor && peo_dist_sq(actor->pos, pos) >= 1.f;
-    c->visible = (uint8_t)visible;
+    c->visible = c->confirmed_sight = (uint8_t)visible;
     if (c->visible) c->last_seen_pos = actor->pos;
     c->pos_ms = ctx->now_ms;
-    c->last_active_ms = c->reported_ms = pending_ms = ctx->now_ms;
+    c->last_sight_ms = c->last_active_ms = c->reported_ms = pending_ms = ctx->now_ms;
     /* 目击位置只影响追踪。直击标志由上报来源明确决定，间接警情不能借用目击。 */
     g_submit_clock_set = 1U;
     g_last_submit_ms = ctx->now_ms;
-    peo_raise_wanted_report(ped, stars, police_report);
+    if (!prepared) {
+        c->via_crime = c->dispatch.recovery_blocked = 1;
+        c->receipt_check = "native_intake";
+        peo_logf("[Law] route=native_intake slot=0x%X crime=0x%X t=%u", slot, crime, ctx->now_ms);
+        peo_submit_report_crime(ref, pos, crime);
+        return PEO_LAW_SUBMITTED; /* Never infer stars, dispatch or a receipt. */
+    }
+    peo_raise_wanted_report(ped, stars, observation == LAW_OFFICER_SIGHT);
     if (!peo_ped_snapshot_current(&expected)) return PEO_LAW_SUBMITTED;
     c4a = peo_law_report_component(ref, ped, slot);
     if (!peo_c4a_owned_by(c4a, ped)) return PEO_LAW_SUBMITTED;
@@ -817,17 +925,22 @@ static PeoLawResult submit_case(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec
 
 PeoLawResult peo_law_submit(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                             uint32_t crime, int stars, int nonlethal) {
-    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, 0, 0, 0);
+    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, LAW_INDIRECT, 0, 0);
+}
+
+/* 双方确实向彼此开枪，允许原生受理。掩体后的目标仍从开枪地点搜索。 */
+PeoLawResult peo_law_submit_exchange(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos, int stars) {
+    return submit_case(ctx, ref, pos, PEO_CRIME_DISCHARGE_GUN, stars, 0, NULL, LAW_FIRE_EXCHANGE, 0, 0);
 }
 
 PeoLawResult peo_law_submit_accomplice(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                                        uint32_t crime, int stars, int nonlethal) {
-    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, 0, 0, 1);
+    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, LAW_INDIRECT, 0, 1);
 }
 
 PeoLawResult peo_law_submit_manual(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
                                    uint32_t crime, int stars, int nonlethal) {
-    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, 0, 1, 0);
+    return submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, LAW_INDIRECT, 1, 0);
 }
 
 PeoLawResult peo_law_submit_officer(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
@@ -844,7 +957,7 @@ PeoLawResult peo_law_submit_officer(const PeoFrameCtx *ctx, PeoEntityRef ref, Pe
     if (ctrl->cfg.debug_log)
         peo_logf("[Law] officer_submit begin slot=0x%X crime=0x%X stars=%d t=%u",
                  tel->sample_actor, crime, stars, ctx->now_ms);
-    PeoLawResult result = submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, 1, 0, 0);
+    PeoLawResult result = submit_case(ctx, ref, pos, crime, stars, nonlethal, NULL, LAW_OFFICER_SIGHT, 0, 0);
     if (ctrl->cfg.debug_log)
         peo_logf("[Law] officer_submit returned slot=0x%X result=%u t=%u",
                  tel->sample_actor, (unsigned)result, ctx->now_ms);
@@ -860,7 +973,8 @@ PeoLawResult peo_law_submit_witness(const PeoFrameCtx *ctx, const PeoPedSnap *su
         !witness_actor_valid(ctx, witness) || peo_is_gang_member_slot(witness->slot) ||
         witness->slot == suspect->slot || peo_ref_equal(witness->ref, suspect->ref) ||
         peo_law_get_wanted_incident(suspect->ref) >= 0) return PEO_LAW_REJECTED;
-    return submit_case(ctx, suspect->ref, pos, crime, stars, crime == PEO_CRIME_ASSAULT_MELEE, witness, 0, 0, 0);
+    int nonlethal = crime == PEO_CRIME_ASSAULT_MELEE || crime == PEO_CRIME_DANGEROUS_DRIVING;
+    return submit_case(ctx, suspect->ref, pos, crime, stars, nonlethal, witness, LAW_INDIRECT, 0, 0);
 }
 
 int peo_law_report(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
@@ -1077,7 +1191,7 @@ static int request_backup(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
     if (transport_incident) c->transport_budget_logged = 0;
     if (!law_dispatch_backup_due(&c->dispatch, ctx->now_ms, limit))
         return hold_backup(c, pursuit_incident, "cooldown");
-    if (!transport_incident && peo_law_searching(ref, c->incident)) return 0;
+    if (!transport_incident && c->reported && !c->visible && !legacy_backup_anywhere()) return 0;
     uint32_t slot = peo_entity_slot(ped);
     if (peo_ent_is_dead(ref) || (!transport_incident && (peo_is_suspect_in_arrest_session(slot) ||
         peo_ped_is_cuffed(ref) || peo_ped_is_being_arrested(ref))) ||
@@ -1209,6 +1323,7 @@ int peo_law_duty_case(const PeoPedSnap *p, PeoDutyCase *out) {
     if (!c || !c->reported || c->closed || !original_actor(c, p->ptr, p->slot) ||
         peo_is_virtual_anchor_slot(p->slot)) return 0;
     int bound = peo_law_has_incident(c->incident);
+    if (!bound && c->via_crime) return 0;
     if (peo_law_has_incident(p->incident_id) && p->incident_id != c->incident) return 0;
     void *law = peo_law_report_component(p->ref, p->ptr, p->slot);
     if (!matches_component(law, p->ptr, c->incident)) return 0;
@@ -1218,9 +1333,10 @@ int peo_law_duty_case(const PeoPedSnap *p, PeoDutyCase *out) {
     if (level < 1) level = c->requested_stars;
     if (level < 1 || level > 5) return 0;
     *out = (PeoDutyCase){
-        .last_seen = c->last_seen_pos, .reported_ms = c->reported_ms, .crime = c->crime,
+        .last_seen = c->last_seen_pos, .last_sight_ms = c->last_sight_ms,
+        .reported_ms = c->reported_ms, .crime = c->crime,
         .incident = bound ? c->incident : PEO_INCIDENT_NONE, .stars = (uint8_t)level,
-        .visible = c->visible, .custody = (uint8_t)custody,
+        .visible = c->confirmed_sight, .custody = (uint8_t)custody,
         .dispatched = c->dispatch.issued, .dispatch_ms = c->dispatch.last_attempt_ms,
         .initial_only = c->dispatch.issued && !c->dispatch.rounds
     };
@@ -1292,10 +1408,11 @@ static void maintain_case(const PeoFrameCtx *ctx, const PeoPedSnap *p, LawCase *
         if (sight == PEO_SIGHT_PLAYER && p->wanted_level) renew_observed_case(c, now);
         c->visible = (uint8_t)visible;
         /* 未目击时只保留初报点或最后一次目击点。补写节流期内的最后目击也不能传入真实新坐标。 */
-        if (visible) c->last_seen_pos = p->pos;
+        c->confirmed_sight = peo_law_position_witnessed(ctx, p, sight);
+        if (c->confirmed_sight) { c->last_seen_pos = p->pos; c->last_sight_ms = now; }
         int legacy = cfg->pursuit_response_mode == PEO_RESPONSE_LEGACY;
         int publish = legacy || cfg->pursuit_response_mode >= PEO_RESPONSE_SIGHT;
-        PeoVec3 center = legacy && !cfg->law_last_seen_search ? p->pos : c->last_seen_pos;
+        PeoVec3 center = c->last_seen_pos;
         if (publish && p->wanted_level && now - c->pos_ms >= LAW_POSITION_UPDATE_MS &&
             (c->position_pending || peo_dist_sq(c->last_pos, center) >= 1.f)) {
             void *ped, *component;
@@ -1336,26 +1453,35 @@ static void maintain_case(const PeoFrameCtx *ctx, const PeoPedSnap *p, LawCase *
                  down ? "incapacitated" : "expired", now - c->reported_ms);
 }
 
-/* 0 星无罪玩家通缉圈免驱赶与防误加 1 星保护。 */
+/* Keep the optional off-duty cordon rule separate from duty authorization.
+ * Duty protection follows the verified shift, including unarmed arrival. */
 #define PLAYER_OFFENSE_CD_MS     12000U
 #define PLAYER_SHIELD_LINGER_MS  5000U
 #define PLAYER_SHIELD_REFRESH_MS 500U
 
-static uint8_t  g_shield_active;
+enum PlayerShield { SHIELD_OFF, SHIELD_DUTY, SHIELD_CORDON };
+static enum PlayerShield g_shield_active;
 static uint32_t g_shield_apply_ms;
 static uint32_t g_shield_scene_ms;
 static uint8_t  g_shield_scene_seen;
 static uint8_t  g_player_offense_seen;
 static uint32_t g_player_offense_ms;
 static PeoEntityRef g_shield_player;
-static PeoEntityRef g_player_harmed[16];
-static uint32_t g_player_harmed_ms[16];
 
-static void apply_player_shield_flags(PeoEntityRef player_ref, int enable) {
-    if (!peo_ref_valid(player_ref) || !peo_ent_exists(player_ref)) return;
-    peo_law_set_all_police_ignore_ped(player_ref, enable);
-    peo_law_suppress_reactions_to_ped(player_ref, enable);
-    peo_law_set_wanted_action_ignored(player_ref, enable);
+static void set_player_shield(enum PlayerShield next, uint32_t now) {
+    if (next == g_shield_active &&
+        (!next || now - g_shield_apply_ms < PLAYER_SHIELD_REFRESH_MS)) return;
+    PeoEntityRef owner = g_shield_player;
+    if (!peo_ref_valid(owner) || !peo_ent_exists(owner)) {
+        g_shield_active = SHIELD_OFF;
+        return;
+    }
+    int protect = next != SHIELD_OFF;
+    peo_law_set_all_police_ignore_ped(owner, protect);
+    peo_law_set_wanted_action_ignored(owner, protect);
+    peo_law_suppress_reactions_to_ped(owner, protect);
+    g_shield_active = next;
+    g_shield_apply_ms = now;
 }
 
 void peo_law_note_player_offense(uint32_t now_ms) {
@@ -1364,111 +1490,81 @@ void peo_law_note_player_offense(uint32_t now_ms) {
 }
 
 void peo_law_release_player_shield(const PeoFrameCtx *ctx) {
-    if (g_shield_active) {
-        if (ctx && ctx->player_valid && peo_ref_valid(ctx->player_ref) && peo_ent_exists(ctx->player_ref)) {
-            apply_player_shield_flags(ctx->player_ref, 0);
-        }
-        if (peo_ref_valid(g_shield_player) &&
-            (!ctx || !peo_ref_equal(g_shield_player, ctx->player_ref)) &&
-            peo_ent_exists(g_shield_player)) {
-            apply_player_shield_flags(g_shield_player, 0);
-        }
-    }
-    g_shield_active = 0U;
-    g_shield_apply_ms = 0U;
+    /* No entity natives while the world is unavailable. Keep the original
+     * generation for cleanup on the first valid frame, never the next owner. */
+    if (!ctx || !ctx->player_valid) return;
+    set_player_shield(SHIELD_OFF, 0);
 }
 
+/* Civilian cordon only. Damage flags are sticky, so record rising edges. */
+static PeoEntityRef g_player_harmed[PEO_MAX_SCANNED_PEDS];
+static int g_harmed_count;
 static int player_new_harm(const PeoFrameCtx *ctx) {
-    if (!ctx || !ctx->player_valid || !peo_ref_valid(ctx->player_ref)) return 0;
+    static PeoEntityRef current[PEO_MAX_SCANNED_PEDS];
+    int count = 0, offense = 0;
     for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *p = &ctx->peds[i];
-        if (!p || p->is_player || p->is_partner || p->is_dead || !peo_ref_valid(p->ref)) continue;
-        if (!peo_ent_damaged_by(p->ref, ctx->player_ref)) continue;
-        int seen = 0, slot = -1;
-        for (int k = 0; k < 16; ++k) {
-            if (peo_ref_equal(g_player_harmed[k], p->ref)) {
-                seen = 1;
-                if (ctx->now_ms - g_player_harmed_ms[k] >= 25000U) {
-                    g_player_harmed_ms[k] = ctx->now_ms;
-                    return 1;
-                }
-                break;
-            }
-            if (slot < 0 && (!peo_ref_valid(g_player_harmed[k]) ||
-                ctx->now_ms - g_player_harmed_ms[k] >= 25000U)) {
-                slot = k;
-            }
-        }
-        if (!seen) {
-            if (slot < 0) slot = 0;
-            g_player_harmed[slot] = p->ref;
-            g_player_harmed_ms[slot] = ctx->now_ms;
-            return 1;
-        }
+        if (p->is_player || peo_ref_equal(p->ref, ctx->player_ref) || !peo_ref_valid(p->ref) ||
+            p->is_dead || p->is_partner || !peo_ent_damaged_by(p->ref, ctx->player_ref)) continue;
+        current[count++] = p->ref;
+        int seen = 0;
+        for (int k = 0; k < g_harmed_count; ++k)
+            if (peo_ref_equal(g_player_harmed[k], p->ref)) { seen = 1; break; }
+        if (!seen) offense = 1;
     }
-    return 0;
+    if (count) peo_memcpy(g_player_harmed, current, (unsigned)count * sizeof(*current));
+    g_harmed_count = count;
+    return offense;
 }
 
 void peo_law_update_player_shield(const PeoFrameCtx *ctx) {
     const PeoControlPage *ctrl = peo_ctrl();
-    if (!ctx || !ctrl || !ctrl->cfg.law_player_cordon_shield || !ctx->player_valid ||
-        ctx->mission_suspended || !peo_ref_valid(ctx->player_ref) || peo_ent_is_dead(ctx->player_ref)) {
+    if (!ctx || !ctrl || !ctx->player_valid || ctx->mission_suspended ||
+        (!ctx->player_on_duty && !ctrl->cfg.law_player_cordon_shield) ||
+        (unsigned)ctx->ped_count > PEO_MAX_SCANNED_PEDS ||
+        !peo_ref_valid(ctx->player_ref) || !peo_ent_exists(ctx->player_ref) || peo_ent_is_dead(ctx->player_ref)) {
         peo_law_release_player_shield(ctx);
-        g_shield_scene_seen = 0U;
+        g_shield_scene_seen = 0;
         return;
     }
 
     if (!peo_ref_equal(ctx->player_ref, g_shield_player)) {
-        if (g_shield_active && peo_ref_valid(g_shield_player) && peo_ent_exists(g_shield_player)) {
-            apply_player_shield_flags(g_shield_player, 0);
-        }
-        peo_memset(g_player_harmed, 0, sizeof(g_player_harmed));
-        peo_memset(g_player_harmed_ms, 0, sizeof(g_player_harmed_ms));
-        g_player_offense_seen = 0U;
-        g_shield_scene_seen = 0U;
-        g_shield_active = 0U;
-        g_shield_apply_ms = 0U;
+        peo_law_release_player_shield(ctx);
+        g_harmed_count = g_player_offense_seen = g_shield_scene_seen = 0;
         g_shield_player = ctx->player_ref;
     }
 
-    int active_scene = (ctx->active_incidents > 0U ||
-                        mod_callvcpd_active_anchor_count() > 0 ||
-                        mod_gang_hit_is_active());
-    if (active_scene) {
-        g_shield_scene_seen = 1U;
-        g_shield_scene_ms = ctx->now_ms;
-    }
-    int near_scene = active_scene ||
-                     (g_shield_scene_seen && ctx->now_ms - g_shield_scene_ms < PLAYER_SHIELD_LINGER_MS);
-
-    int offense_now = peo_ped_is_shooting(ctx->player_ref) ||
-                      peo_ped_is_in_melee(ctx->player_ref) ||
-                      peo_ped_is_jacking(ctx->player_ref) ||
-                      player_new_harm(ctx);
-    if (offense_now) {
-        peo_law_note_player_offense(ctx->now_ms);
-    }
-    int offense_active = g_player_offense_seen &&
-                         (ctx->now_ms - g_player_offense_ms < PLAYER_OFFENSE_CD_MS);
-
-    if (offense_active || !near_scene) {
-        peo_law_release_player_shield(ctx);
+    if (ctx->player_on_duty) {
+        g_shield_scene_seen = 0;
+        const PeoPedSnap *player = snapshot(ctx, ctx->player_ref);
+        if (!ctx->player_ptr || peo_resolve_entity_ref(&ctx->player_ref) != ctx->player_ptr ||
+            (player && (player->is_cuffed || player->is_being_arrested))) {
+            peo_law_release_player_shield(ctx);
+            return;
+        }
+        set_player_shield(SHIELD_DUTY, ctx->now_ms);
         return;
     }
 
-    if (ctx->player_wanted_level == 1 && g_shield_active) {
+    if (player_new_harm(ctx) || peo_ped_is_shooting(ctx->player_ref) ||
+        peo_ped_is_in_melee(ctx->player_ref) || peo_ped_is_jacking(ctx->player_ref))
+        peo_law_note_player_offense(ctx->now_ms);
+    int offense = g_player_offense_seen && ctx->now_ms - g_player_offense_ms < PLAYER_OFFENSE_CD_MS;
+
+    /* Explicit legacy cordon option only. A duty flag can never authorize a
+     * one-star correction during a delayed sign-out or character change. */
+    if (ctx->active_incidents || mod_callvcpd_active_anchor_count() > 0 || mod_gang_hit_is_active()) {
+        g_shield_scene_seen = 1U;
+        g_shield_scene_ms = ctx->now_ms;
+    }
+    if (offense || !g_shield_scene_seen || ctx->now_ms - g_shield_scene_ms >= PLAYER_SHIELD_LINGER_MS) {
+        peo_law_release_player_shield(ctx);
+        return;
+    }
+    if (ctx->player_wanted_level == 1 && g_shield_active == SHIELD_CORDON) {
         peo_player_clear_wanted(ctx->player_ref);
         peo_logf("[Law] 已拦截无罪玩家通缉圈误加1星");
         return;
     }
-    if (ctx->player_wanted_level != 0) {
-        peo_law_release_player_shield(ctx);
-        return;
-    }
-
-    if (!g_shield_active || ctx->now_ms - g_shield_apply_ms >= PLAYER_SHIELD_REFRESH_MS) {
-        apply_player_shield_flags(ctx->player_ref, 1);
-        g_shield_active = 1U;
-        g_shield_apply_ms = ctx->now_ms;
-    }
+    set_player_shield(ctx->player_wanted_level ? SHIELD_OFF : SHIELD_CORDON, ctx->now_ms);
 }

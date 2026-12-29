@@ -7,6 +7,7 @@ static PeoPedSnap *native_open(int mode, int stars) {
     PeoPedSnap *p = entities[2].p;
     assert(peo_law_report(&frame, p->ref, p->pos, 123, stars, stars == 1));
     wanted(2, stars, 912);
+    frame.player_on_duty = 1;
     entities[2].on_screen = 1;
     tick(500);
     assert(peo_law_case_owned(p->ref, 912));

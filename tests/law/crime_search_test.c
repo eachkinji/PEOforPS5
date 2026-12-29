@@ -5,7 +5,6 @@
 #include <string.h>
 #include "crime_search.h"
 #include "law_events.h"
-#include "mod_hud_gfx.h"
 
 _Static_assert(LAW_POSITION_UPDATE_MS == 500U, "expected two position updates per second");
 
@@ -14,16 +13,7 @@ static int alive[MAX_HANDLES], moves[MAX_HANDLES], blue[MAX_HANDLES], created, r
 static PeoVec3 center[MAX_HANDLES];
 static float radii[MAX_HANDLES];
 static uint32_t now, written[MAX_HANDLES], closed_incident;
-static unsigned totals[PEO_HUD_WANTED_ROWS];
 static const PeoConfig defaults = {.crime_wanted_blip_enabled=1, .crime_blip_lost_grace_ms=500};
-
-static void expect_totals(unsigned a, unsigned b, unsigned c, unsigned d, unsigned e) {
-    const unsigned expected[PEO_HUD_WANTED_ROWS] = {a,b,c,d,e};
-    if (memcmp(expected, totals, sizeof(totals)))
-        fprintf(stderr, "t=%u wanted [%u %u %u %u %u], got [%u %u %u %u %u]\n",
-                now, a,b,c,d,e, totals[0],totals[1],totals[2],totals[3],totals[4]);
-    assert(!memcmp(expected, totals, sizeof(totals)));
-}
 
 static void update(const PeoFrameCtx *frame, const PeoConfig *cfg, const CrimeContact *contacts) {
     now = frame->now_ms;
@@ -34,7 +24,6 @@ static void finish(int lost_handles) {
     crime_search_reset(1);
     crime_search_reset(1);
     assert(created == removed + lost_handles);
-    expect_totals(0,0,0,0,0);
     for (int h = 1; h <= created; ++h) assert(!alive[h] && blue[h] == 1);
     created = removed = 0;
 }
@@ -73,12 +62,6 @@ void peo_blip_remove(int32_t h) {
     alive[h] = 0;
     ++removed;
 }
-/* No global native blip pool or in-place radius writer is available here. */
-void mod_hud_gfx_set_wanted(unsigned stars, unsigned count) {
-    assert(stars >= 1 && stars <= PEO_HUD_WANTED_ROWS && count <= PEO_MAX_SCANNED_PEDS);
-    totals[stars-1U] = count;
-}
-
 static void test_contact_lifecycle(void) {
     PeoFrameCtx f = {.ped_count=1, .peds={{.ref={2,1}, .slot=2, .pos={.y=9},
                         .wanted_level=1, .incident_id=11}}};
@@ -86,7 +69,6 @@ static void test_contact_lifecycle(void) {
     CrimeContact contact = {.state=CRIME_CONTACT_OWNED, .stars=1, .pos={.y=7}};
     update(&f, &cfg, &contact);
     assert(alive[1] && center[1].y == 7 && radii[1] == 22.5f && !moves[1]);
-    expect_totals(1,0,0,0,0);
     assert(crime_search_tracks(2));
     cfg.crime_blip_live = 1;
     f.now_ms = 499;
@@ -94,20 +76,18 @@ static void test_contact_lifecycle(void) {
     assert(center[1].y == 7 && !moves[1]);
     ++f.now_ms;
     update(&f, &cfg, &contact);
-    assert(center[1].y == 9 && moves[1] == 1);
+    assert(center[1].y == 7 && !moves[1]); /* a legacy setting cannot disclose a live position */
     cfg.crime_blip_live = 0;
     f.now_ms += 500;
     update(&f, &cfg, &contact);
     assert(center[1].y == 7);
     contact.seen = 1;
     update(&f, &cfg, &contact);
-    expect_totals(1,0,0,0,0);
     f.ped_count = 0;
     update(&f, &cfg, &contact);
     f.now_ms += 500;
     update(&f, &cfg, &contact);
-    assert(!alive[1] && !crime_search_tracks(2) && moves[1] == 2);
-    expect_totals(0,0,0,0,0);
+    assert(!alive[1] && !crime_search_tracks(2) && !moves[1]);
     crime_search_reset(1);
     puts("PASS independent map object, read-only case data and expiry");
 
@@ -121,7 +101,6 @@ static void test_contact_lifecycle(void) {
         {.state=CRIME_CONTACT_PENDING, .reported_ms=f.now_ms, .stars=1, .pos={.y=5}}};
     update(&f, &cfg, pair);
     assert(created == 3 && center[2].y == 3 && center[3].y == 5);
-    expect_totals(0,0,0,0,0);
     f.now_ms += 50;
     pair[0].pos.y = 3.125f;
     pair[0].seen = 1;
@@ -129,7 +108,6 @@ static void test_contact_lifecycle(void) {
     f.peds[1].pos.y = 80;
     update(&f, &cfg, pair);
     assert(center[2].y == 3 && center[3].y == 5 && !moves[2]);
-    expect_totals(0,0,0,0,0);
     f.now_ms += 50;
     pair[0].state = CRIME_CONTACT_OWNED;
     pair[0].seen = 0;
@@ -137,7 +115,6 @@ static void test_contact_lifecycle(void) {
     f.peds[0].pos.y = 80;
     update(&f, &cfg, pair);
     assert(created == 3 && center[2].y == 3 && !moves[2]);
-    expect_totals(1,0,0,0,0);
     f.now_ms += 400;
     update(&f, &cfg, pair);
     assert(created == 3 && removed == 1 && center[2].y == 3.125f && moves[2] == 1);
@@ -146,7 +123,6 @@ static void test_contact_lifecycle(void) {
     pair[1].pos.y = 80;
     update(&f, &cfg, pair);
     assert(alive[3] && center[3].y == 80);
-    expect_totals(1,0,0,0,0);
     ++f.now_ms;
     update(&f, &cfg, pair);
     assert(alive[3]); /* LAW can extend a pending case while a receipt progresses. */
@@ -161,7 +137,6 @@ static void test_contact_lifecycle(void) {
     f.peds[1].incident_id = 55;
     update(&f, &cfg, pair);
     assert(!alive[4] && alive[5] && alive[2]);
-    expect_totals(2,0,0,0,0);
     finish(0);
     puts("PASS independent pending rings, last sight, binding, timeout and unrelated case");
 }
@@ -206,7 +181,6 @@ static void test_moving_crew(void) {
     drive(&f, crew, 1500, 18, 4);
     drive(&f, crew, 2000, 40, 4);
     assert(moves[1] == 2 && moves[2] == 2 && moves[3] == 4);
-    expect_totals(0,0,3,0,0);
     assert(center[1].x == 13.125f && center[2].x == 13.25f && center[3].x == 40);
     drive(&f, crew, 2050, 41, 6);
     assert(center[1].x == 13.125f && center[2].x == 41 && center[3].x == 40);
@@ -219,7 +193,6 @@ static void test_moving_crew(void) {
     f.peds[1].wanted_level = crew[1].stars = 4;
     update(&f, &defaults, crew);
     assert(created == 3 && !removed && alive[1] && alive[2] && alive[3]);
-    expect_totals(0,0,2,1,0);
     assert(radii[2] == 22.5f && center[2].x == 41 && center[2].y == 101 && moves[2] == 3);
     f.now_ms += 349;
     update(&f, &defaults, crew);
@@ -231,7 +204,6 @@ static void test_moving_crew(void) {
     disabled.crime_wanted_blip_enabled = 0;
     update(&f, &disabled, crew);
     assert(removed == 3);
-    expect_totals(0,0,0,0,0);
     for (unsigned slot = 2; slot <= 4; ++slot) assert(!crime_search_tracks(slot));
     finish(0);
     puts("PASS three moving rings, throttle across wrap, lost sight, reacquisition and individual upgrade");
@@ -365,76 +337,46 @@ static void test_delayed_resize(void) {
     puts("PASS delayed radius change keeps one moving ring until removal succeeds");
 }
 
-static void test_wanted_counts(void) {
-    PeoFrameCtx f = {.ped_count=12, .now_ms=UINT32_MAX-100U};
+static void test_ring_capacity(void) {
+    PeoFrameCtx f = {.ped_count=PEO_MAX_SCANNED_PEDS, .now_ms=UINT32_MAX-100U};
     CrimeContact c[PEO_MAX_SCANNED_PEDS];
     for (unsigned i = 0; i < PEO_MAX_SCANNED_PEDS; ++i) {
-        f.peds[i] = (PeoPedSnap){.slot=i+1, .ref={i+1,1}, .incident_id=91, .wanted_level=3};
-        c[i] = (CrimeContact){.state=CRIME_CONTACT_OWNED, .stars=3};
+        f.peds[i] = (PeoPedSnap){.slot=i+1, .ref={i+1,1}, .incident_id=i+91, .wanted_level=3};
+        c[i] = (CrimeContact){.state=CRIME_CONTACT_EXTERNAL, .stars=3};
     }
     update(&f, &defaults, c);
-    expect_totals(0,0,12,0,0);
-    f.ped_count = 18;
-    const unsigned levels[] = {1,2,2,2,4,4,5};
-    for (unsigned i = 0; i < 7; ++i)
-        f.peds[11+i].wanted_level = c[11+i].stars = levels[i];
-    f.peds[17].slot = 257; /* Same lookup bucket as the first person. */
-    f.peds[17].incident_id = 92;
-    c[17].state = CRIME_CONTACT_EXTERNAL;
+    assert(!created); /* No witness for any of the external cases yet. */
+    for (unsigned i = 0; i < PEO_MAX_SCANNED_PEDS; ++i) c[i].seen = 1;
     update(&f, &defaults, c);
-    expect_totals(1,3,11,2,1);
-    assert(created == 16 && !removed && crime_search_tracks(17) && crime_search_tracks(257));
+    assert(created == 16 && !removed);
+    assert(crime_search_tracks(16) && !crime_search_tracks(17));
 
-    f.ped_count = 19;
-    PeoPedSnap saved = f.peds[18];
-    f.peds[18] = f.peds[0];
-    c[18] = c[0];
+    /* A skipped contact keeps its actual ring only through the grace window.
+     * A confirmed closure releases it immediately, even across clock wrap. */
+    c[0].state = c[1].state = CRIME_CONTACT_SKIP;
     update(&f, &defaults, c);
-    expect_totals(1,3,11,2,1);
-    f.peds[18] = saved;
-    f.ped_count = 16;
-    update(&f, &defaults, c);
-    expect_totals(1,3,11,2,1);
     f.now_ms += 499;
-    closed_incident = 92;
+    closed_incident = 91;
     update(&f, &defaults, c);
-    expect_totals(1,3,11,2,0);
-    assert(!crime_search_tracks(257) && crime_search_tracks(1));
+    assert(removed == 1 && !crime_search_tracks(1) && crime_search_tracks(2));
     closed_incident = 0;
     ++f.now_ms;
     update(&f, &defaults, c);
-    expect_totals(1,3,11,1,0);
-    assert(!crime_search_tracks(17));
+    assert(removed == 2 && !crime_search_tracks(2) && crime_search_tracks(17));
+    update(&f, &defaults, c);
+    assert(created == 18 && crime_search_tracks(18) && !crime_search_tracks(19));
 
-    f.ped_count = 18;
+    c[2].state = CRIME_CONTACT_HIDE;
     update(&f, &defaults, c);
-    expect_totals(1,3,11,2,1);
-    c[16].state = CRIME_CONTACT_HIDE; /* Death or custody beyond the ring cap. */
-    c[17].state = CRIME_CONTACT_SKIP;
-    ++f.peds[17].ref.hi; /* Slot reassigned. Never inherit another person's grace. */
-    update(&f, &defaults, c);
-    expect_totals(1,3,11,1,0);
-    assert(!crime_search_tracks(17) && !crime_search_tracks(257));
-    assert(created == 16 && !removed);
-
-    f.ped_count = PEO_MAX_SCANNED_PEDS;
-    for (unsigned i = 0; i < PEO_MAX_SCANNED_PEDS; ++i) {
-        c[i].state = CRIME_CONTACT_EXTERNAL;
-        f.peds[i].wanted_level = c[i].stars = 5;
-    }
-    update(&f, &defaults, c);
-    expect_totals(0,0,0,0,PEO_MAX_SCANNED_PEDS);
-    assert(created == 16 && !removed);
-    c[17].state = CRIME_CONTACT_PENDING;
-    update(&f, &defaults, c);
-    expect_totals(0,0,0,0,PEO_MAX_SCANNED_PEDS-1);
+    assert(removed == 3 && !crime_search_tracks(3) && crime_search_tracks(19));
+    assert(created == removed + 16);
     finish(0);
-    assert(!crime_search_tracks(PEO_MAX_SCANNED_PEDS));
-    puts("PASS full scan wanted counts independent of ring cap, receipt, grace, reuse and closure");
+    assert(!crime_search_tracks(19));
+    puts("PASS full scan without HUD, 16-ring cap, release, grace, reuse and closure");
 }
 
 int main(void) {
-    test_wanted_counts();
+    test_ring_capacity();
     test_contact_lifecycle();
     test_moving_crew();
     test_small_displacements();

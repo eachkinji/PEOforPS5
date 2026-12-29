@@ -85,10 +85,10 @@ static unsigned record_cost(const char *s) {
 
 /* A second ink pass over the full line keeps adjacent outlines from
  * erasing strokes. No solid panels or independent colored status badges. */
-static void record_line(const char *text, float right, float y, float step) {
+static void record_ink(const char *text, float right, float y, float step, int outline) {
     unsigned n = 0;
     while (text[n]) ++n;
-    for (unsigned layer = 0; layer < 2; ++layer) {
+    for (unsigned layer = outline ? 0U : 1U; layer < 2; ++layer) {
         float x = right;
         int color = layer ? 252 : 8;
         for (unsigned j = n; j > 0; --j) {
@@ -112,30 +112,64 @@ static void record_line(const char *text, float right, float y, float step) {
     }
 }
 
-static unsigned draw_bodycam(unsigned remaining) {
+static void record_line(const char *text, float right, float y, float step) {
+    record_ink(text,right,y,step,1);
+}
+
+/* Keep the camera effect independent of the amount of text in the HUD.
+ * Losing one slot to a longer unit number must not blink the whole screen.
+ * Under pressure, first shed the outline, then admit complete rows only. */
+static unsigned draw_bodycam(unsigned remaining,uint32_t now) {
     BodycamLines lines;
     record_labels(&lines);
     int badge = g_vis.badge < 15 && g_badge_sheet[g_vis.badge / 4U].ready;
     int fx = !!g_vis.bodycam.effects;
     unsigned cost = record_cost(lines.time) + record_cost(lines.device) +
                     record_cost(lines.unit) + record_cost(lines.status) + 1U + badge + fx;
-    if (remaining < cost) return remaining;
-    if (fx)
+    int outline = hud_extra_fits(HUD_CAM_OUTLINE,now,remaining,cost,1);
+    if (!outline) ++hud_frames.cam_fit;
+    if (!remaining) return 0;
+    if (fx) {
         record_sprite(&g_camera_sheet, 960, 540, 1920, 1080, 1.5f, 149.5f, 157, 105, 255, 255, 255, 255);
-    record_line(lines.time,   1706,  76, 19.6f);
-    record_line(lines.device, 1706, 112, 19.6f);
+        if (!--remaining) return 0;
+    }
+    --remaining; /* aperture */
+    unsigned divisor = outline ? 1U : 2U;
+    unsigned time_cost = record_cost(lines.time)/divisor;
+    if (hud_extra_fits(HUD_CAM_TIME,now,remaining,time_cost,!outline)) {
+        record_ink(lines.time,1706,76,19.6f,outline);
+        remaining -= time_cost;
+    } else if (remaining>=8U) {
+        /* Both clock formats have the same eight-character time at +6. */
+        lines.time[14]=0;
+        record_ink(lines.time+6,1706,76,19.6f,0);
+        remaining-=8;
+    }
+    unsigned device_cost = record_cost(lines.device)/divisor;
+    if (hud_extra_fits(HUD_CAM_DEVICE,now,remaining,device_cost,!outline)) {
+        record_ink(lines.device,1706,112,19.6f,outline);
+        remaining -= device_cost;
+    }
     record_sprite(&g_camera_sheet, 1774, 94, 98, 98, 160, 148, 96, 96, 255, 230, 35, 246);
 
     /* Align the enlarged badge with the aperture's right edge. Keep both
      * rows centered on its vertical axis, including while the sheet loads. */
     const float edge = 1823.f, size = 168.f, center = 936.f;
     float right = badge ? edge - size - 18.f : 1816.f;
-    record_line(lines.unit,   right, center-18.f, 17.5f);
-    record_line(lines.status, right, center+18.f, 17.5f);
-    if (badge) {
+    unsigned unit_cost = record_cost(lines.unit)/divisor, status_cost = record_cost(lines.status)/divisor;
+    if (hud_extra_fits(HUD_CAM_UNIT,now,remaining,unit_cost,!outline)) {
+        record_ink(lines.unit,right,center-18.f,17.5f,outline);
+        remaining -= unit_cost;
+    }
+    if (hud_extra_fits(HUD_CAM_STATUS,now,remaining,status_cost,!outline)) {
+        record_ink(lines.status,right,center+18.f,17.5f,outline);
+        remaining -= status_cost;
+    }
+    if (badge && hud_extra_fits(HUD_CAM_BADGE,now,remaining,1,!outline)) {
         unsigned i = g_vis.badge;
         record_sprite(&g_badge_sheet[i / 4U], edge-size*.5f, center, size, size,
                       (i%2U)*128U, ((i/2U)%2U)*128U, 128, 128, 255, 255, 255, 251);
+        --remaining;
     }
-    return remaining - cost;
+    return remaining;
 }

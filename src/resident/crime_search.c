@@ -2,12 +2,11 @@
 #include "crime_search.h"
 #include "law_dispatch.h" /* LAW_REPORT_WAIT_MS */
 #include "law_events.h"
-#include "mod_hud_gfx.h"
 
 #define CRIME_BLIP_RETRY_MS 500U
 #define CRIME_BLIPS 16
 
-/* 每案只保留一个淡蓝色核心圈。圈本身不触发警戒，也不决定 HUD 的计数。 */
+/* 每案只保留一个淡蓝色核心圈，圈本身不触发警戒。 */
 typedef struct SearchRing {
     int32_t handle;
     PeoVec3 drawn_pos;
@@ -27,34 +26,6 @@ typedef struct WantedBlipState {
 
 static WantedBlipState g_blips[CRIME_BLIPS];
 
-/* 按人计数。轮换两份名单，优先放入本帧已确认的嫌犯，余量才用于短暂缺样。
- * 按槽索引，完整引用区分换人。存储下标加一，0 表示表尾。 */
-typedef struct WantedPerson {
-    PeoEntityRef ref;
-    uint32_t slot, incident, lost_ms;
-    uint16_t next;
-    uint8_t stars, lost;
-} WantedPerson;
-typedef struct WantedRoster {
-    WantedPerson people[PEO_MAX_SCANNED_PEDS];
-    uint16_t first[256], size;
-} WantedRoster;
-static WantedRoster g_rosters[2];
-static unsigned g_roster_index;
-
-static WantedPerson *find_person(WantedRoster *r, uint32_t slot) {
-    for (uint16_t idx = r->first[slot & 255U]; idx; idx = r->people[idx-1].next)
-        if (r->people[idx-1].slot == slot) return &r->people[idx-1];
-    return NULL;
-}
-
-static void add_person(WantedRoster *r, WantedPerson person) {
-    uint16_t *first = &r->first[person.slot & 255U];
-    person.next = *first;
-    r->people[r->size++] = person;
-    *first = r->size;
-}
-
 static int valid_center(PeoVec3 pos) {
     return __builtin_isfinite(pos.x) && __builtin_isfinite(pos.y) && __builtin_isfinite(pos.z);
 }
@@ -73,23 +44,13 @@ static void drop_blip(WantedBlipState *b, int remove, const char *why) {
     peo_memset(b, 0, sizeof(*b));
 }
 
-static void clear_wanted_blip(int remove) {
-    WantedRoster *r = &g_rosters[g_roster_index];
-    r->size = 0;
-    peo_memset(r->first, 0, sizeof(r->first));
-    for (unsigned stars = 1; stars <= PEO_HUD_WANTED_ROWS; ++stars)
-        mod_hud_gfx_set_wanted(stars, 0);
-    for (int i = 0; i < CRIME_BLIPS; ++i)
-        if (g_blips[i].slot) drop_blip(&g_blips[i], remove, "reset");
-}
-
 void crime_search_reset(int remove_handles) {
-    clear_wanted_blip(remove_handles);
+    for (int i = 0; i < CRIME_BLIPS; ++i)
+        if (g_blips[i].slot) drop_blip(&g_blips[i], remove_handles, "reset");
 }
 
 int crime_search_tracks(uint32_t slot) {
     if (!slot) return 0;
-    if (find_person(&g_rosters[g_roster_index], slot)) return 1;
     for (int i = 0; i < CRIME_BLIPS; ++i)
         if (g_blips[i].slot == slot) return 1;
     return 0;
@@ -114,7 +75,7 @@ static int draw_ring(SearchRing *r, PeoVec3 center, float radius, uint32_t now) 
         if (!peo_blip_exists(r->handle)) {
             *r = (SearchRing){0};
         } else if (resize) {
-            /* 仅显式改变半径配置时换圈。升降星只更新 HUD。 */
+            /* 星级变化不重建搜索圈。 */
             peo_blip_remove(r->handle);
             if (peo_blip_exists(r->handle)) {
                 /* 引擎尚未回收时保留旧圈。限速重试换圈，避免叠圈。 */
@@ -167,37 +128,6 @@ static void draw_search(WantedBlipState *b, uint32_t now, const PeoConfig *cfg) 
     }
 }
 
-static void show_case_stars(const PeoFrameCtx *ctx, const PeoConfig *cfg, const CrimeContact *contacts) {
-    WantedRoster *prev = &g_rosters[g_roster_index];
-    g_roster_index ^= 1U;
-    WantedRoster *now = &g_rosters[g_roster_index];
-    now->size = 0;
-    peo_memset(now->first, 0, sizeof(now->first));
-    for (int i = 0; i < ctx->ped_count && i < PEO_MAX_SCANNED_PEDS; ++i) {
-        const PeoPedSnap *p = &ctx->peds[i];
-        const CrimeContact *c = &contacts[i];
-        if (!p->slot || !peo_ref_valid(p->ref)) continue;
-        WantedPerson *old = find_person(prev, p->slot);
-        if (old && (c->state != CRIME_CONTACT_SKIP || !peo_ref_equal(old->ref, p->ref)))
-            old->stars = 0; /* 有明确结果或槽位已复用，不保留上一人的宽限。 */
-        if ((c->state != CRIME_CONTACT_OWNED && c->state != CRIME_CONTACT_EXTERNAL) ||
-            !peo_law_has_incident(p->incident_id) || !c->stars || find_person(now, p->slot)) continue;
-        add_person(now, (WantedPerson){.ref=p->ref, .slot=p->slot, .incident=p->incident_id,
-            .stars=c->stars > PEO_HUD_WANTED_ROWS ? PEO_HUD_WANTED_ROWS : c->stars});
-    }
-    for (unsigned i = 0; i < prev->size && now->size < PEO_MAX_SCANNED_PEDS; ++i) {
-        WantedPerson *old = &prev->people[i];
-        if (!old->stars) continue;
-        if (!old->lost) { old->lost = 1; old->lost_ms = ctx->now_ms; }
-        if (ctx->now_ms - old->lost_ms < cfg->crime_blip_lost_grace_ms &&
-            !peo_law_case_closed(old->ref, old->incident)) add_person(now, *old);
-    }
-    unsigned totals[PEO_HUD_WANTED_ROWS] = {0};
-    for (unsigned i = 0; i < now->size; ++i) ++totals[now->people[i].stars - 1U];
-    for (unsigned i = 0; i < PEO_HUD_WANTED_ROWS; ++i)
-        mod_hud_gfx_set_wanted(i + 1U, totals[i]);
-}
-
 /* 同一实体可在后续案件中再次出现。回执只能接续原上报时间对应的临时圈。 */
 static int continues_case(const WantedBlipState *b, const PeoPedSnap *p, const CrimeContact *contact) {
     if (!peo_ref_equal(b->ref, p->ref)) return 0;
@@ -227,7 +157,10 @@ static void update_contacts(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
             if (!x->slot && !free_slot) free_slot = x;
         }
         if (hide) continue;
-        PeoVec3 center = cfg->crime_blip_live ? p->pos : contact->pos;
+        /* An external case has no report location here. Until the first
+         * witness, even its initial scan would reveal the fleeing actor. */
+        if (!b && contact->state == CRIME_CONTACT_EXTERNAL && !contact->seen) continue;
+        PeoVec3 center = contact->pos;
         int valid = valid_center(center);
         if (!valid && !b) continue;
         if (!b && free_slot) {
@@ -248,9 +181,9 @@ static void update_contacts(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
             b->spotted = 1;
             b->last_seen_ms = now;
         }
-        /* 一旦看不见，外部案件保留旧圈心，自有案只认 LAW 的记录。 */
-        if (valid && (contact->state != CRIME_CONTACT_EXTERNAL || b->seen || cfg->crime_blip_live))
-            b->last_pos = center;
+        /* The report seeds the ring. Only another real observation can
+         * move it. Blip recreation, receipt and config changes cannot. */
+        if (b->seen) b->last_pos = center;
     }
     for (int i = 0; i < CRIME_BLIPS; ++i) {
         WantedBlipState *b = &g_blips[i];
@@ -273,7 +206,6 @@ static void update_contacts(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
 
 void crime_search_update(const PeoFrameCtx *ctx, const PeoConfig *cfg,
                          const CrimeContact *contacts) {
-    if (!cfg->crime_wanted_blip_enabled) { clear_wanted_blip(1); return; }
-    show_case_stars(ctx, cfg, contacts);
+    if (!cfg->crime_wanted_blip_enabled) { crime_search_reset(1); return; }
     update_contacts(ctx, cfg, contacts);
 }

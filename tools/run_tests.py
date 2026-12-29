@@ -10,12 +10,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Link with only the public header and each module's own dependencies.
 EXTRA_SOURCES = {
+    "assets/hud_packs_test.c": ["src/loader/hud_packs.c"],
+    "assets/hud_stream_test.c": ["src/loader/hud_packs.c"],
+    "radio/db_test.c": ["src/radio/radio_db.c"],
+    "radio/timeline_test.c": ["src/radio/radio_timeline.c"],
+    "radio/vehicle_test.c": ["src/radio/radio_db.c", "src/radio/radio_timeline.c"],
     "fpv/fpv_test.c": ["src/resident/bodycam.c", "src/resident/vehicle_cam.c", "src/resident/police_assignment.c"],
     "pursuit/intercept_test.c": ["src/resident/pursuit_intercept.c", "src/resident/police_assignment.c"],
     "law/crime_search_test.c": ["src/resident/crime_search.c"],
     "law/crime_traffic_test.c": ["src/resident/crime_traffic.c"],
     "law/crime_reports_test.c": ["src/resident/crime_reports.c"],
     "law/law_dispatch_test.c": ["src/resident/law_dispatch.c"],
+    "scene/scene_test.c": ["src/resident/mod_callouts.c", "src/resident/duty_evidence.c"],
+    "dispatch/callouts_test.c": ["src/resident/duty_evidence.c", "src/resident/duty_dispatch.c"],
+    "field/field_test.c": ["src/resident/duty_dispatch.c", "src/resident/duty_evidence.c"],
+    "evidence/evidence_test.c": ["src/resident/duty_evidence.c"],
     "arrest/arrest_test.c": ["src/resident/police_assignment.c"],
     "law/law_test.c": ["src/resident/law_dispatch.c", "src/resident/police_assignment.c"],
     "vcpd/dispatch_radio_test.c": ["src/resident/dispatch_radio.c"],
@@ -36,7 +45,7 @@ def main():
             exe = Path(tmp) / (src.stem + (".exe" if os.name == "nt" else ""))
             flags = ["-std=c11", "-O1", "-UNDEBUG", "-Wall", "-Wextra", "-Wno-unused-parameter",
                      "-Wno-unused-function", "-ffunction-sections", "-fdata-sections",
-                     "-Isrc/common", "-Isrc/loader", "-Isrc/resident"]
+                     "-Isrc/common", "-Isrc/loader", "-Isrc/resident", "-Isrc/radio"]
             if os.name == "posix":
                 flags += ["-D_DEFAULT_SOURCE", "-Wl,--gc-sections", "-lm"]
             extra = EXTRA_SOURCES.get(src.relative_to("tests").as_posix(), ())

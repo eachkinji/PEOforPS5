@@ -157,7 +157,16 @@ static void fake_lock_drop(void *p) {
     --fake_lock_depth;
 }
 
+static uint32_t wear_width = 8;
+static _Alignas(8) uint16_t wear_indices[16];
+static uint16_t *index_ptr = wear_indices;
+static _Alignas(8) uint8_t wear_data[0x400];
+static uint64_t wear_pools[16];
+static uint64_t *pools_ptr = wear_pools;
 static uintptr_t mapped(uint32_t rva) {
+    if (rva == PS5_RVA_ECS_COMP_STRIDE) return (uintptr_t)&wear_width;
+    if (rva == PS5_RVA_ECS_INDEX_TABLE) return (uintptr_t)&index_ptr;
+    if (rva == PS5_RVA_ECS_POOL_TABLE) return (uintptr_t)&pools_ptr;
     if (rva == PS5_RVA_NATIVE_LOCK) return (uintptr_t)&fake_native_lock;
     if (rva == PS5_RVA_NATIVE_LOCK_FN) return (uintptr_t)&fake_lock_take;
     if (rva == PS5_RVA_NATIVE_UNLOCK_FN) return (uintptr_t)&fake_lock_drop;
@@ -930,7 +939,7 @@ static void test_task_ownership(void) {
     assert(peo_task_can_issue(ped) && !g_task_policy.count);
     peo_task_stand_still(ped, 1200);
     peo_task_stand_still(ped, 1200);
-    ctrl.tel.script_stage = PEO_STAGE_AMBIENT;
+    ctrl.tel.script_stage = PEO_STAGE_CALLOUTS;
     assert(!peo_task_can_issue(ped) && peo_task_can_issue(other));
     peo_task_stand_still(ped, 1200);
     peo_task_stand_still(other, 1200);
@@ -970,6 +979,33 @@ static void test_task_ownership(void) {
     puts("PASS task ownership, native calls, generation, crew release, clock wrap and arrest priority");
 }
 
+static void test_wearables(void) {
+    _Alignas(8) uint8_t meta[4][0x60] = {0};
+    uint64_t rows[2][15] = {{0}}, keys[4] = {1, 2, 3, 4};
+    PeoWearable kit[4];
+    wear_pools[14] = (uintptr_t)wear_data;
+    wear_pools[15] = sizeof(wear_data);
+    uint32_t count = 4;
+    memcpy(wear_data+0x160,&count,sizeof count);
+    for (int i=0;i<2;i++) {
+        uint64_t page_address = (uintptr_t)rows[i];
+        memcpy(wear_data+0x168+i*8,&page_address,8);
+    }
+    for (unsigned i=0;i<4;i++) {
+        uint32_t category=0x2300U+i;
+        memcpy(meta[i]+0x54,&category,4);
+        rows[i/3][5*(i%3)] = (uintptr_t)meta[i];
+        rows[i/3][5*(i%3)+1] = (uintptr_t)&keys[i];
+    }
+    assert(peo_worn_items(created,kit,4)==4 && kit[3].category==0x2303 && kit[3].item_variant==4);
+    assert(!peo_worn_items(created,kit,3));
+    rows[1][1]=0;
+    assert(!peo_worn_items(created,kit,4));
+    wear_indices[15]=UINT16_MAX;
+    assert(!peo_worn_items(created,kit,4) && !fake_lock_depth);
+    puts("PASS wardrobe page boundary, malformed entry, missing component and lock release");
+}
+
 int main(void) {
     test_world_clock();
     test_camera_capacity();
@@ -1001,6 +1037,7 @@ int main(void) {
     PeoEntityRef result = {0};
     uint32_t slot = 0x60001;
     memcpy((uint8_t *)actor + OFF_ENTITY_SLOT, &slot, sizeof(slot));
+    test_wearables();
     PeoVec3 first = {0.2f, -0.1f, 0.9f};
     assert(peo_async_ped_start(&a, &frame, 7, first, -1.25f, 1, 2) == 1);
     frame.now_ms = 100;

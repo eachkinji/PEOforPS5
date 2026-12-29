@@ -11,6 +11,8 @@
 #include <stdarg.h>
 #include "entry.c"
 #include "mod_interact_call.c"
+#include "duty_dependencies.h"
+#include "duty_dispatch.c"
 #include "mod_duty.c"
 
 static PeoControlPage page;
@@ -30,6 +32,14 @@ static PeoEntityRef hl_ref;
 static uint32_t hw_buttons;
 static const PeoEntityRef target = {7, 1};
 static uint8_t npc[14][OFF_ENTITY_TYPE_BYTE + 1];
+/* Opt-in driving fixture. Keep normal phone scenarios on foot. */
+enum { PATROL_CAR=9, SECOND_CAR=10, FRONT_DRIVER=11, FRONT_CAR=12 };
+typedef struct {
+    unsigned car;
+    int civilian, passenger, shooting, traffic;
+    float speed;
+} PatrolFixture;
+static PatrolFixture patrol;
 
 int peo_ped_is_phone_active(PeoEntityRef ref) { return handset != -1 && handset != 9 && handset != 13 && handset != 14; }
 int peo_mobile_begin_call(PeoEntityRef ref) {
@@ -66,8 +76,9 @@ int mod_callvcpd_report_npc(const PeoFrameCtx *ctx, PeoEntityRef ref, int stars,
 void mod_callvcpd_cancel_all(const PeoFrameCtx *ctx) { ++canceled; }
 uint8_t mod_callvcpd_get_selected_stars(void) { return 2; }
 void mod_callvcpd_set_selected_stars(uint8_t stars) { assert(0); }
-uint8_t mod_callvcpd_get_scanner_override(void) { return 0; }
-void mod_callvcpd_set_scanner_override(uint8_t mode) { assert(0); }
+static uint8_t panel_scanner;
+uint8_t mod_callvcpd_get_scanner_override(void) { return panel_scanner; }
+void mod_callvcpd_set_scanner_override(uint8_t mode) { assert(mode<=2); panel_scanner=mode; }
 void mod_callvcpd_set_crime_index(uint16_t index) { page.cfg.vcpd_crime_index = index; }
 uint16_t mod_callvcpd_get_crime_index(void) { return page.cfg.vcpd_crime_index; }
 
@@ -100,6 +111,14 @@ int mod_gang_hit_start_hold(const PeoFrameCtx *ctx, PeoVec3 center, int32_t id) 
 PeoSharedArrestSlot g_peo_shared_arrests[PEO_MAX_ARREST_SLOTS];
 static uint32_t backup_ms, gun_report_ms = 1;
 int32_t peo_law_get_wanted_incident(PeoEntityRef ref) { return -1; }
+void peo_player_clear_wanted(PeoEntityRef ref) { assert(peo_ref_equal(ref, g_frame.player_ref)); }
+int peo_law_report_pending(PeoEntityRef ref) { return 0; }
+int peo_law_submit_busy(const PeoFrameCtx *ctx) { return 0; }
+PeoLawResult peo_law_submit_officer(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos,
+                                    uint32_t crime, int stars, int nonlethal) {
+    assert(0); /* Merely opening the desk cannot start a case. */
+    return PEO_LAW_REJECTED;
+}
 int mod_police_ai_busy_elsewhere(PeoEntityRef cop, PeoEntityRef suspect) { return 0; }
 int mod_police_ai_engaged_with(PeoEntityRef cop, PeoEntityRef suspect) { return 0; }
 int peo_law_duty_snapshot(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoPedSnap *out) { return 0; }
@@ -124,7 +143,12 @@ int peo_law_reinforce(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoVec3 pos) {
 }
 
 PeoVec3 peo_ent_coords(PeoEntityRef ref) {
-    (void)ref;
+    if (patrol.car && ref.lo==patrol.car) return g_frame.player_pos;
+    if (patrol.traffic && ref.lo==FRONT_CAR) {
+        PeoVec3 pos=g_frame.player_pos;
+        pos.y+=30.f;
+        return pos;
+    }
     return (PeoVec3){10.0f, 0.0f, 0.0f};
 }
 int mod_gang_hit_is_active(void) { return gang_active; }
@@ -157,9 +181,53 @@ int peo_hud_is_ready(void) { return 0; }
 int peo_hud_show_welcome(void) { assert(0); return 0; }
 int peo_ent_exists(PeoEntityRef ref) { return peo_ref_valid(ref) && ref.lo != (unsigned)missing; }
 int peo_ent_is_dead(PeoEntityRef ref) { return 0; }
+int peo_ped_in_combat_with(PeoEntityRef ref, PeoEntityRef other) { return 0; }
+int peo_ent_on_screen(PeoEntityRef ref) { return 1; }
+float peo_ent_speed(PeoEntityRef ref) {
+    if (patrol.car && ref.lo==patrol.car) return patrol.speed;
+    return patrol.traffic && ref.lo==FRONT_CAR ? 20.f : 0.f;
+}
+float peo_ent_heading(PeoEntityRef ref) { return 0.f; }
+int peo_veh_is_police_ptr(void *veh,PeoEntityRef ref) {
+    return patrol.car && !patrol.civilian && ref.lo==patrol.car && veh==npc[patrol.car];
+}
+int peo_ped_snapshot_current(const PeoPedSnap *p) {
+    return p && p->ptr && peo_resolve_entity_ref(&p->ref)==p->ptr && p->slot==peo_entity_slot(p->ptr);
+}
+int peo_path_closest_veh_node(PeoVec3 pos, PeoVec3 *out, float *heading) {
+    *out = pos;
+    *heading = 0.f;
+    return 1;
+}
+static int pin_live[3];
+static PeoVec3 pin_point[3];
+int32_t peo_blip_add_radius(uint32_t style, PeoVec3 pos, float radius) {
+    assert(style == PEO_BLIP_STYLE_RADIUS && (radius == 30.f || radius == 22.f));
+    int id = radius == 30.f ? 1 : 2;
+    assert(!pin_live[id]);
+    pin_point[id] = pos;
+    pin_live[id] = 1;
+    return id;
+}
+int peo_blip_exists(int32_t id) { return id > 0 && id <= 2 && pin_live[id]; }
+void peo_blip_set_coords(int32_t id, PeoVec3 pos) { assert(peo_blip_exists(id)); pin_point[id] = pos; }
+void peo_blip_add_modifier(int32_t id, uint32_t hash) { assert(peo_blip_exists(id) && hash == PEO_BLIP_MOD_YELLOW); }
+void peo_blip_remove(int32_t id) { assert(peo_blip_exists(id)); pin_live[id] = 0; }
 void *peo_resolve_entity_ref(const PeoEntityRef *ref) { return ref->lo < 14 && ref->hi == 1 ? npc[ref->lo] : NULL; }
 uint32_t peo_entity_slot(void *entity) { for (int i=1;i<14;++i) if (entity==npc[i]) return i; assert(0); return 0; }
 int peo_ped_is_human(PeoEntityRef ref) { return 1; }
+int peo_ped_is_ambient(PeoEntityRef ref) { return 1; }
+PeoEntityRef peo_ped_get_vehicle(PeoEntityRef ref) {
+    if (patrol.car && peo_ref_equal(ref,g_frame.player_ref)) return (PeoEntityRef){patrol.car,1};
+    if (patrol.traffic && ref.lo==FRONT_DRIVER) return (PeoEntityRef){FRONT_CAR,1};
+    return (PeoEntityRef){0};
+}
+PeoEntityRef peo_veh_ped_in_seat(PeoEntityRef veh, int seat) {
+    if (patrol.car && veh.lo==patrol.car && seat==(patrol.passenger ? 0 : -1)) return g_frame.player_ref;
+    if (patrol.traffic && veh.lo==FRONT_CAR && seat==-1) return (PeoEntityRef){FRONT_DRIVER,1};
+    return (PeoEntityRef){0};
+}
+uint64_t peo_ent_model(PeoEntityRef ref) { return 0x1122334455667788ULL; }
 int peo_ped_is_cop_fast(void *obj, PeoEntityRef ref) { return 0; }
 int peo_ped_is_armed(PeoEntityRef ref, int flags) { return 0; }
 void peo_ped_holster(PeoEntityRef ref) { assert(0); }
@@ -171,8 +239,8 @@ int peo_speech_is_ped_playing(PeoEntityRef ref) { return 0; }
 void peo_speech_stop_ped(PeoEntityRef ref) { assert(peo_ref_equal(ref, g_frame.player_ref)); }
 int peo_ped_is_cuffed(PeoEntityRef ref) { return 0; }
 int peo_ped_is_being_arrested(PeoEntityRef ref) { return 0; }
-int peo_ped_is_in_any_vehicle(PeoEntityRef ref) { return 0; }
-int peo_ped_is_shooting(PeoEntityRef ref) { return 0; }
+int peo_ped_is_in_any_vehicle(PeoEntityRef ref) { return peo_ref_valid(peo_ped_get_vehicle(ref)); }
+int peo_ped_is_shooting(PeoEntityRef ref) { return patrol.shooting && peo_ref_equal(ref,g_frame.player_ref); }
 int peo_is_virtual_anchor_slot(uint32_t slot) { return 0; }
 int peo_is_local_player_slot(uint32_t slot) { return 0; }
 int peo_is_gang_member_slot(uint32_t slot) { return 0; }
@@ -202,8 +270,6 @@ int peo_photo_project(PeoEntityRef ref, PeoVec3 p, float *x, float *y) {
     *x = px[ref.lo]; *y = py[ref.lo]; return *x >= 0.f;
 }
 int peo_ent_has_los(PeoEntityRef from, PeoEntityRef to) { return to.lo != (unsigned)no_los; }
-int mod_arrest_spawn_test(const PeoFrameCtx *ctx) { assert(0); return 0; }
-int mod_pursuit_spawn_test(const PeoFrameCtx *ctx) { assert(0); return 0; }
 void mod_arrest_invalidate_snapshot(void) {}
 void mod_fpv_tick(const PeoFrameCtx *ctx, uint32_t now_ms) {}
 void mod_fpv_reset(void) {}
@@ -212,6 +278,21 @@ void mod_fpv_phone_publish(const PeoFrameCtx *ctx, PeoPhoneState *state) {}
 int mod_fpv_active(void) { return 0; }
 int mod_fpv_is_bodycam(void) { return 0; }
 void mod_phone_ui_init(void) {}
+static DutyDisplay panel_view;
+static int panel_input, panel_visible=1;
+int mod_phone_ui_take_panel(void) { return DUTY_PANEL_NONE; }
+void mod_phone_ui_set_panel(int open) { panel_input=open; }
+void mod_phone_ui_panel_frame(const PeoFrameCtx *ctx, uint32_t now_ms) {}
+void mod_hud_gfx_panel(const DutyDisplay *snapshot) {
+    panel_view = snapshot ? *snapshot : (DutyDisplay){0};
+}
+int mod_hud_gfx_panel_visible(void) { return panel_visible; }
+int peo_world_clock(PeoWorldClock *out) {
+    *out=(PeoWorldClock){.hour=17,.minute=9};
+    return 1;
+}
+void mod_hud_gfx_set_duty(const PeoPhoneState *phone) {}
+void dispatch_radio_report(const PeoFrameCtx *ctx, int from_vcpd) {}
 void mod_phone_ui_shutdown(void) {}
 void mod_phone_ui_suspend(void) {}
 void mod_phone_ui_script_tick(const PeoFrameCtx *ctx) {}
@@ -219,6 +300,20 @@ void mod_hud_gfx_init(void) {}
 void mod_hud_gfx_shutdown(void) {}
 void mod_hud_gfx_invalidate(void) {}
 void mod_hud_gfx_draw_frame(uint32_t now_ms) {}
+/* Desktop phone events run the camera/HUD fast path without an audio source. */
+void mod_hud_radio_update(const PeoRadioFrame *f) { assert(!f || !f->police_count); }
+void mod_hud_radio_intel(const PeoRadioFrame *f, uint32_t now_ms) { assert(!f || !f->police_count); }
+void mod_hud_radio_pause(void) {}
+/* This fixture has no external reports, gang encounters or LAW records. */
+void mod_hud_radio_case(const PeoRadioCase *s, uint32_t now_ms) { assert(!s || s->count<=PEO_RADIO_PERSON_CAP); }
+int mod_npc_crime_external(const PeoFrameCtx *ctx, int i, uint8_t *stars, uint8_t *visible) { return 0; }
+uint32_t crime_group_radio(const PeoPedSnap *p, uint8_t *faction) { *faction=0; return 0; }
+uint8_t callout_scene_radio(const PeoPedSnap *p, uint8_t *faction, uint8_t *attending) {
+    *faction=0;
+    *attending=0;
+    return 0;
+}
+int32_t patrol_progress_native_case(const PeoFrameCtx *ctx, const PeoPedSnap *p) { return -1; }
 void mod_hud_gfx_set_scan(PeoHudScanState state, float progress, uint8_t color) { scan_hud = state; }
 void mod_hud_gfx_set_call(PeoHudCallState state, uint32_t elapsed) { call_hud = state; }
 void mod_phone_audio_init(void) {}
@@ -265,10 +360,6 @@ UNUSED_MODULE(mod_gang_hit)
 UNUSED_MODULE(mod_npc_crime)
 UNUSED_MODULE(mod_police_ai)
 UNUSED_MODULE(mod_pursuit)
-static int ambient_state;
-void mod_ambient_crime_reset(void) { ambient_state = PEO_RANDOM_DISABLED; }
-void mod_ambient_crime_tick(const PeoFrameCtx *ctx) {}
-int mod_ambient_crime_status(void) { return ambient_state; }
 void pursuit_intercept_reset(void) {}
 void pursuit_intercept_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {}
 #undef UNUSED_MODULE
@@ -318,6 +409,7 @@ static void advance(unsigned ms) {
 }
 
 #ifdef TEST_VCPD
+#include "phone_duty_panel.h"
 static void duty_press(int event) {
     desktop_event(event);
     assert(peo_client_result() == PEO_PENDING);
@@ -326,22 +418,106 @@ static void duty_press(int event) {
     assert(!calls && !canceled && !mod_interact_is_calling());
 }
 
+static void duty_page(int event, int destination) {
+    desktop_event(event);
+    advance(0);
+    assert(desktop_screen()->page == destination && !peo_client_waiting());
+}
+
+static void end_shift(void) {
+    duty_page(EV_DUTY_SET, 2);
+    assert(g_frame.player_on_duty);
+    advance(400);
+    duty_press(EV_APPLY);
+    assert(desktop_screen()->page == 3 && !g_frame.player_on_duty);
+}
+
+static void test_shift_setup(void) {
+    const struct desktop_screen *screen = desktop_screen();
+    duty_page(EV_DUTY_SETUP, 11);
+    duty_page(EV_DUTY_SET, 11);
+    assert(!g_frame.player_on_duty && strstr(screen->texts[TXT_MODE], "VCPD"));
+    duty_press(EV_DUTY_AGENCY);
+    assert(peo_client_get(PH_DUTY_AGENCY) == 1);
+    duty_press(EV_DUTY_UNIFORM);
+    assert(peo_client_get(PH_DUTY_UNIFORM) == 1 && strstr(screen->texts[TXT_GUARD], "水警"));
+    duty_press(EV_DUTY_AGENCY | PHONE_EV_LEFT);
+    assert(!peo_client_get(PH_DUTY_AGENCY) && strstr(screen->texts[TXT_GUARD], "摩巡"));
+    duty_press(EV_DUTY_AGENCY | PHONE_EV_LEFT);
+    assert(peo_client_get(PH_DUTY_AGENCY) == 2);
+    duty_press(EV_DUTY_UNIFORM);
+    assert(peo_client_get(PH_DUTY_UNIFORM) == 2 && !g_frame.player_on_duty);
+    duty_page(EV_SETUP_BACK, 3);
+    duty_page(EV_DUTY_UNIFORM, 3);
+    assert(strstr(screen->texts[TXT_REVIEW], "保留原装"));
+}
+
 static void test_duty_buttons(void) {
     const struct desktop_screen *screen = desktop_screen();
     desktop_event(EV_DUTY);
     advance(0);
     assert(screen->page == 3 && !peo_client_get(PH_DUTY_ACTIVE));
-    assert(page.cfg.ambient_mode == PEO_RANDOM_OFF && peo_client_get(PH_RANDOM_MODE) == PEO_RANDOM_OFF);
-    assert(strstr(screen->texts[TXT_RADIO], "关闭"));
-    assert(!peo_client_send(PH_RANDOM_STATUS, PEO_RANDOM_WITNESSED));
-    assert(!peo_client_send(PH_RANDOM_MODE, PEO_RANDOM_MELEE + 1));
-    duty_press(EV_RANDOM_MODE);
-    assert(page.cfg.ambient_mode == PEO_RANDOM_OBSERVE && !g_frame.player_on_duty);
-    assert(peo_client_get(PH_RANDOM_MODE) == PEO_RANDOM_OBSERVE && strstr(screen->texts[TXT_RADIO], "只观察"));
-    ambient_state = PEO_RANDOM_SCAN;
+    assert(page.cfg.callout_mask == 15 && peo_client_get(PH_CALLOUT_MASK) == 15);
+    assert(!peo_client_send(PH_RETIRED_MODE, 1) && !peo_client_send(PH_RETIRED_ARREST, 0));
+    assert(!peo_client_send(PH_RETIRED_PURSUIT, 0) && !peo_client_send(PH_CALLOUT_MASK, 16));
+    duty_page(EV_DUTY_CALLOUTS, 8);
+    duty_press(EV_CALLOUT_FOOT);
+    assert(page.cfg.callout_mask == 13 && strstr(screen->texts[TXT_GUARD], "已关闭"));
+    duty_press(EV_CALLOUT_SWITCH);
+    assert(!peo_client_get(PH_CALLOUT_MASK) && !g_frame.player_on_duty);
+    duty_press(EV_CALLOUT_SWITCH);
+    assert(page.cfg.callout_mask == 15);
+    duty_page(EV_CALLOUT_BACK, 3);
+    assert(peo_client_get(PH_DUTY_REASON) == DUTY_STATION);
+    duty_page(EV_DUTY_SET, 3);
+    assert(!g_frame.player_on_duty && strstr(screen->texts[TXT_WAVES], "30 米"));
+    duty_press(EV_DUTY_PIN);
+    assert(pin_live[1] && peo_client_get(PH_DUTY_PINNED));
+    g_frame.player_pos = (PeoVec3){-1258.06f, -1411.74f, 5.77f};
     advance(300);
-    assert(peo_client_get(PH_RANDOM_STATUS) == PEO_RANDOM_SCAN && strstr(screen->texts[TXT_STATS], "寻找"));
+    assert(peo_client_get(PH_DUTY_REASON) == DUTY_OK && peo_client_get(PH_DUTY_POST) == 6);
+    assert(peo_client_get(PH_DUTY_POST_M) == 0 && pin_point[1].x == g_frame.player_pos.x);
+    test_shift_setup();
     duty_press(EV_DUTY_SET);
+    assert(!pin_live[1] && peo_client_get(PH_DUTY_ROLE) == DUTY_ROLE_PATROL);
+    assert(peo_client_get(PH_DUTY_IDENTITY) == 1 && peo_client_get(PH_DUTY_BADGE) == 16);
+    assert(g_frame.duty_agency == 2 && simulated_agency == 2 && simulated_uniform == 2);
+    assert(!peo_client_send(PH_DUTY_UNIFORM, 0) && !peo_client_send(PH_DUTY_AGENCY, 1));
+    puts("PASS VCPD pre-shift agency and outfit applied at sign-in, preferences locked while active");
+    page.career.pay = 750;
+    advance(300);
+    duty_page(EV_DUTY_UNIT, 5);
+    int car_key = peo_client_get(PH_DUTY_KEY);
+    duty_press(EV_DUTY_GARAGE);
+    assert(peo_client_get(PH_DUTY_CAR) == DUTY_UNIT_PENDING);
+    assert(!peo_client_send(PH_DUTY_GARAGE,car_key)); /* Stale request cannot cancel the car. */
+    duty_press(EV_DUTY_GARAGE);
+    assert(peo_client_get(PH_DUTY_CAR) == DUTY_UNIT_NONE);
+    puts("PASS VCPD garage via mailbox, stale duplicate, cancellation");
+    int issue_key = peo_client_get(PH_DUTY_KEY);
+    duty_page(EV_DUTY_EQUIP, 10);
+    assert(!strcmp(screen->texts[TXT_CRIME], "K17"));
+    duty_page(EV_EQUIP_BACK, 5);
+    assert(peo_client_get(PH_DUTY_KEY) == issue_key);
+    duty_page(EV_DUTY_EQUIP, 10);
+    advance(400);
+    duty_press(EV_EQUIP_APPLY);
+    assert(g_frame.player_on_duty && screen->page == 5 && peo_client_get(PH_DUTY_KEY) != issue_key);
+    assert(!peo_client_send(PH_DUTY_EQUIP, issue_key));
+    assert(peo_client_send(PH_DUTY_EQUIP, peo_client_get(PH_DUTY_KEY)));
+    advance(300);
+    assert(peo_client_result() == PEO_REJECTED); /* once per shift, even with a fresh key */
+    int supply_key = peo_client_get(PH_DUTY_KEY);
+    duty_page(EV_DUTY_BUY, 10);
+    assert(strstr(screen->texts[TXT_CRIME], "KVGA-12") && strstr(screen->texts[TXT_WAVES], "$750"));
+    advance(400);
+    duty_press(EV_EQUIP_APPLY);
+    assert(screen->page == 5 && peo_client_get(PH_DUTY_KEY) != supply_key);
+    assert(!peo_client_send(PH_DUTY_BUY, supply_key));
+    duty_page(EV_UNIT_BACK, 3);
+    g_frame.player_pos = (PeoVec3){0};
+    advance(300);
+    duty_page(EV_DUTY_CASES, 4);
     assert(g_frame.player_on_duty && peo_client_get(PH_DUTY_COUNT) == 2);
     int first = peo_client_get(PH_DUTY_AT(0, DUTY_TOKEN));
     int second = peo_client_get(PH_DUTY_AT(1, DUTY_TOKEN));
@@ -354,19 +530,19 @@ static void test_duty_buttons(void) {
     duty_press(EV_DUTY_FOCUS);
     assert(peo_client_get(PH_DUTY_SELECTED) == second && strstr(screen->texts[TXT_CRIME], "主案"));
     assert(peo_client_get(PH_DUTY_AT(0, DUTY_TOKEN)) == second);
-    duty_press(EV_RANDOM_MODE);
-    assert(page.cfg.ambient_mode == PEO_RANDOM_MELEE && strstr(screen->texts[TXT_RADIO], "徒手袭击"));
-    ambient_state = PEO_RANDOM_WITNESSED;
-    advance(300);
-    assert(peo_client_get(PH_RANDOM_STATUS) == PEO_RANDOM_WITNESSED);
-    assert(!strcmp(screen->texts[TXT_STATS], "已观察到袭击"));
+    duty_page(EV_CASES_BACK, 3);
+    duty_page(EV_DUTY_CALLOUTS, 8);
+    duty_press(EV_CALLOUT_SHOOTOUT);
+    assert(page.cfg.callout_mask == 7 && strstr(screen->texts[TXT_RADIO], "已关闭"));
     assert(peo_client_get(PH_DUTY_SELECTED) == second && peo_client_get(PH_DUTY_COUNT) == 2);
     assert(!backup_ms && !calls);
-    duty_press(EV_RANDOM_MODE | PHONE_EV_LEFT);
-    assert(page.cfg.ambient_mode == PEO_RANDOM_OBSERVE && g_frame.player_on_duty);
-    assert(ambient_state == PEO_RANDOM_DISABLED && peo_client_get(PH_RANDOM_STATUS) == PEO_RANDOM_DISABLED);
-    duty_press(EV_RANDOM_MODE | PHONE_EV_LEFT);
-    assert(page.cfg.ambient_mode == PEO_RANDOM_OFF && peo_client_get(PH_RANDOM_MODE) == PEO_RANDOM_OFF);
+    duty_press(EV_CALLOUT_SHOOTOUT);
+    assert(page.cfg.callout_mask == 15 && g_frame.player_on_duty);
+    duty_page(EV_CALLOUT_BACK, 3);
+    duty_page(EV_DUTY_CASES, 4);
+    duty_page(EV_DUTY_CHECKS, 7);
+    assert(strstr(screen->texts[TXT_CRIME], "枪击"));
+    duty_page(EV_CHECKS_BACK, 4);
     duty_press(EV_DUTY_BACKUP);
     assert(backup_ms && strstr(screen->texts[TXT_MODE], "已请求支援"));
     duty_press(EV_DUTY_LEAVE);
@@ -379,13 +555,141 @@ static void test_duty_buttons(void) {
     advance(300);
     assert(peo_client_result() == PEO_REJECTED && !peo_client_get(PH_DUTY_SELECTED));
     assert(strstr(screen->texts[TXT_CRIME], "警情已变化"));
-    duty_press(EV_DUTY_SET);
+    duty_page(EV_CASES_BACK, 3);
+    advance(51000);
+    int next = peo_client_get(PH_DUTY_OFFER);
+    assert(next && next != second && peo_client_get(PH_DUTY_SECONDS) == 20);
+    assert(strstr(screen->texts[TXT_CRIME], "枪击") && strstr(screen->texts[TXT_REVIEW], "20 秒"));
+    duty_press(EV_DUTY_DECLINE);
+    assert(!peo_client_get(PH_DUTY_OFFER) && !peo_client_get(PH_DUTY_SELECTED));
+    advance(51000);
+    assert(peo_client_get(PH_DUTY_OFFER) == first);
+    duty_press(EV_DUTY_ACCEPT);
+    assert(peo_client_get(PH_DUTY_SELECTED) == first && !peo_client_get(PH_DUTY_OFFER));
+    duty_page(EV_DUTY_REPORT, 6);
+    assert(!strcmp(screen->texts[TXT_STARS], "2")); /* Taking a case twice counts once. */
+    duty_page(EV_REPORT_BACK, 3);
+    end_shift();
     assert(!g_frame.player_on_duty && !peo_client_get(PH_DUTY_ACTIVE));
     desktop_event(EV_DUTY_BACK);
     advance(0);
     assert(!screen->page && peo_client_get(PH_CRIME) == 29);
     assert(strstr(screen->texts[TXT_RADIO], "调度电台"));
-    puts("PASS VCPD duty and random crime buttons through phone mailbox, command dispatch and published status");
+    puts("PASS VCPD station, shift, real-case offers, callout filters, checks, backup, stale replacement and report via mailbox");
+}
+
+static void test_patrol_buttons(void) {
+    const struct desktop_screen *screen = desktop_screen();
+    int saved_count = g_frame.ped_count;
+    g_frame.ped_count = 0;
+    g_frame.player_pos = (PeoVec3){-1258.06f, -1411.74f, 5.77f};
+    advance(300);
+    duty_page(EV_DUTY, 3);
+    /* The three routine patrols are the fallback with callouts disabled. */
+    duty_page(EV_DUTY_CALLOUTS, 8);
+    duty_press(EV_CALLOUT_SWITCH);
+    assert(!peo_client_get(PH_CALLOUT_MASK));
+    duty_page(EV_CALLOUT_BACK, 3);
+    duty_press(EV_DUTY_SET);
+    int resolved = peo_client_get(PH_DUTY_RESOLVED);
+    for (int kind = 1; kind <= 3; ++kind) {
+        advance(51000);
+        assert(peo_client_get(PH_DUTY_EVENT) == kind && !peo_client_get(PH_DUTY_COUNT));
+        int token = peo_client_get(PH_DUTY_OFFER);
+        assert(token > 0 && !pin_live[2]);
+        duty_press(EV_DUTY_ACCEPT);
+        assert(pin_live[2] && peo_client_get(PH_DUTY_EVENT_ACTIVE) == token);
+        assert(!peo_client_get(PH_DUTY_SELECTED));
+        g_frame.player_pos = pin_point[2];
+        advance(300);
+        if (kind > 1) {
+            assert(strstr(screen->texts[TXT_CRIME], kind == 2 ? "下车徒步巡逻 8 秒" : "停稳 15 秒"));
+            advance(kind == 2 ? 7600 : 14600);
+            assert(pin_live[2]);
+            advance(500);
+        }
+        assert(!pin_live[2] && !peo_client_get(PH_DUTY_EVENT_ACTIVE));
+        assert(peo_client_get(PH_DUTY_RESOLVED) == resolved + kind);
+    }
+    advance(51000);
+    duty_press(EV_DUTY_ACCEPT);
+    duty_page(EV_DUTY_CASES, 4);
+    duty_press(EV_DUTY_LEAVE);
+    assert(!pin_live[2] && peo_client_get(PH_DUTY_RESOLVED) == resolved + 3);
+    duty_page(EV_CASES_BACK, 3);
+    duty_page(EV_DUTY_CALLOUTS, 8);
+    duty_press(EV_CALLOUT_SWITCH);
+    assert(peo_client_get(PH_CALLOUT_MASK) == 15);
+    duty_page(EV_CALLOUT_BACK, 3);
+    simulated_callout = (PeoCalloutInfo){.id=CO_ACCIDENT, .serial=55, .stage=2, .site=1, .noticed=1,
+                                          .point={12.f, 8.f, 0.f}};
+    advance(300);
+    int scene = peo_client_get(PH_DUTY_OFFER);
+    assert(scene > 0 && peo_client_get(PH_DUTY_EVENT) == 4 && strstr(screen->texts[TXT_CRIME], "双车事故"));
+    duty_press(EV_DUTY_ACCEPT);
+    assert(simulated_callout.accepted && peo_client_get(PH_DUTY_EVENT_ACTIVE) == scene);
+    duty_page(EV_DUTY_CASES, 4);
+    assert(strstr(screen->texts[TXT_RADIO], "自动结束") && strstr(screen->texts[TXT_MODE], "现场处置"));
+    assert(strstr(screen->texts[TXT_STATS], "警方继续处置"));
+    assert(!peo_client_get(PH_DUTY_RADIO));
+    page.cfg.vcpd_scanner_audio = 0;
+    advance(300);
+    assert(!peo_client_get(PH_DUTY_RADIO) && peo_client_get(PH_DUTY_EVENT_ACTIVE) == scene);
+    page.cfg.vcpd_scanner_audio = 1;
+    g_frame.player_pos = simulated_callout.point;
+    advance(300);
+    assert(peo_client_get(PH_DUTY_EVENT_ACTIVE) == scene); /* Arrival alone cannot clear the scene. */
+    simulated_callout.resolved = 1;
+    advance(300);
+    assert(!simulated_callout.id && !peo_client_get(PH_DUTY_EVENT_ACTIVE));
+    duty_page(EV_CASES_BACK, 3);
+    duty_page(EV_DUTY_REPORT, 6);
+    duty_page(EV_DUTY_HISTORY, 9);
+    assert(strstr(screen->texts[TXT_CRIME], "双车事故") && strstr(screen->texts[TXT_WAVES], "现场处置"));
+    duty_page(EV_LOG_BACK, 6);
+    duty_page(EV_REPORT_BACK, 3);
+
+    PeoPedSnap saved = g_frame.peds[0];
+    g_frame.peds[0] = g_frame.peds[5]; /* Civilian 8, outside of the active LAW cases. */
+    g_frame.ped_count = 1;
+    advance(300);
+    assert(!peo_client_get(PH_DUTY_COUNT));
+    duty_press(EV_DUTY_INSPECT);
+    int manual = peo_client_get(PH_DUTY_SELECTED);
+    assert(manual > 0 && peo_client_get(PH_DUTY_AT(0, DUTY_STATE)) == DUTY_INQUIRY);
+    assert(!peo_client_get(PH_DUTY_AT(0, DUTY_STARS)) && !peo_client_send(PH_DUTY_BACKUP, manual));
+    duty_page(EV_DUTY_CASES, 4);
+    assert(strstr(screen->texts[TXT_CRIME], "主动盘查") && !strstr(screen->texts[TXT_CRIME], "★"));
+    duty_page(EV_DUTY_CHECKS, 7);
+    assert(strstr(screen->texts[TXT_STATS], "核查身份"));
+    duty_page(EV_CHECKS_BACK, 4);
+    duty_press(EV_DUTY_LEAVE);
+    assert(!peo_client_get(PH_DUTY_SELECTED) && !peo_client_get(PH_DUTY_COUNT));
+    duty_page(EV_CASES_BACK, 3);
+    simulated_callout = (PeoCalloutInfo){.id=CO_SUSPICIOUS, .serial=56, .stage=2, .slot=8,
+                                          .target=g_frame.peds[0].ref, .last_seen=g_frame.peds[0].pos};
+    advance(300);
+    assert(!peo_client_get(PH_DUTY_COUNT) && !peo_client_get(PH_DUTY_OFFER));
+    simulated_callout.noticed=1;
+    advance(300);
+    int inquiry = peo_client_get(PH_DUTY_OFFER);
+    assert(inquiry > 0 && inquiry != manual && strstr(screen->texts[TXT_CRIME], "可疑人员"));
+    duty_press(EV_DUTY_ACCEPT);
+    assert(simulated_callout.accepted && peo_client_get(PH_DUTY_SELECTED) == inquiry);
+    duty_page(EV_DUTY_CASES, 4);
+    duty_press(EV_DUTY_LEAVE);
+    assert(simulated_callout.serial==56 && !simulated_callout.accepted && !peo_client_get(PH_DUTY_SELECTED));
+    advance(300);
+    assert(!peo_client_get(PH_DUTY_OFFER) && simulated_callout.id==CO_SUSPICIOUS);
+    simulated_callout=(PeoCalloutInfo){0};
+    duty_page(EV_CASES_BACK, 3);
+    end_shift();
+    duty_page(EV_DUTY_BACK, 0);
+    g_frame.peds[0] = saved;
+    g_frame.ped_count = saved_count;
+    g_frame.player_pos = (PeoVec3){0};
+    advance(300);
+    puts("PASS patrol objectives, scene clearance, duty log, manual stop and zero-star dispatch via phone");
 }
 #endif
 
@@ -646,6 +950,8 @@ int main(void) {
     assert(!desktop_screen()->page);
 
     test_duty_buttons();
+    test_patrol_buttons();
+    test_standalone_panel();
 
     /* 普通报警通话与中途撤回 */
     handset = 4;
@@ -710,8 +1016,8 @@ int main(void) {
     advance(300);
     assert(desktop_screen()->page == 1 && !calls && peo_client_result() == PEO_READY);
     assert(page.cfg.gang_wave_size == 3 && peo_client_get(PH_GANG_SIZE) == 3);
-    assert(!peo_client_send(PH_RANDOM_MODE, PEO_RANDOM_MELEE));
-    assert(peo_client_result() == PEO_REJECTED && page.cfg.ambient_mode == PEO_RANDOM_OFF);
+    assert(!peo_client_send(PH_CALLOUT_MASK, 0));
+    assert(peo_client_result() == PEO_REJECTED && page.cfg.callout_mask == 15);
     for (int tier = 0; tier <= PEO_GANG_WEAPON_MAX; ++tier) {
         desktop_event(EV_WEAPON);
         advance(300);

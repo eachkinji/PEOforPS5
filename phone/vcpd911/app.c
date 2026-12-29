@@ -2,8 +2,10 @@
 #include "vcpd_text.h"
 #include <string.h>
 
-enum { HOME, SETTINGS, CHECK_TEST, DUTY };
+enum { HOME, SETTINGS, END_SHIFT, DUTY, CASES, UNIT, REPORT, CHECKS, CALLOUTS, HISTORY, EQUIP, SHIFT_SETUP };
+static int duty_page(void) { return (page >= DUTY && page <= HISTORY) || page == SHIFT_SETUP; }
 #include "duty.h"
+#include "proto.h"
 
 /* Original phone labels. The old keyboard overlay had a different list. */
 static const char *const levels[] = {
@@ -73,20 +75,36 @@ static void draw(void) {
         } else if (sent_field == PH_CANCEL) {
             message(local_text("已处理撤回请求", "Withdrawal processed"));
             awaiting_reply = 0;
-        } else if (sent_field == PH_STARS || sent_field == PH_SCANNER || sent_field == PH_RANDOM_MODE) {
+        } else if (sent_field == PH_STARS || sent_field == PH_SCANNER || sent_field == PH_CALLOUT_MASK ||
+                   peo_duty_preference(sent_field)) {
             /* The new selection itself is the feedback for these rows. */
             awaiting_reply = 0;
         }
     }
     const char *feedback = status();
     phone_text(TXT_STATUS, feedback);
-    if (page != DUTY) duty_view.session = duty_view.token = 0;
-    /* In the first three slots, bit zero is the switch and bit one is the
-     * language. This keeps each slot within the SDK binding limit. */
+    int in_duty = duty_page();
+    if (!in_duty && page != END_SHIFT && page != EQUIP) duty_view = (struct DutyView){0};
+    /* Every toggle carries a language bit so no model has >32 bindings. */
     for (size_t i = 0; i < MODULES; ++i) {
         int value = online && get(modules[i].field);
-        if (i < 3 && phone_english()) value |= 2;
+        if (phone_english()) value |= 2;
+        if (page == END_SHIFT && modules[i].slot == INT_ARREST) value = can_relieve();
+        if (page == DUTY && modules[i].slot == INT_ARREST) {
+            int inspect = online && get(PH_DUTY_ACTIVE) && !get(PH_DUTY_SELECTED) && !get(PH_DUTY_EVENT_ACTIVE);
+            value = phone_english() ? 3 - inspect : inspect;
+        }
         phone_int(modules[i].slot, value);
+    }
+    if (page == EQUIP || (review.session && supply_review())) {
+        if (review.session) draw_equip();
+        return;
+    }
+    if (page == END_SHIFT || review.session) {
+        phone_text(TXT_GUARD, review.before.value[PH_DUTY_FIELD] != DUTY_F_IDLE ?
+                   local_text("解除控制并下班", "Release and end shift") :
+                   local_text("确认下班", "End shift"));
+        return;
     }
     if (!online) {
         phone_text(TXT_STATS, feedback);
@@ -94,11 +112,12 @@ static void draw(void) {
         phone_text(TXT_CRIME, "—");
         phone_text(TXT_WAVES, "—");
         phone_text(TXT_MODE, "—");
-        phone_text(TXT_RADIO, page == DUTY ? "—" : local_text("监听调度电台: —", "Dispatch radio · —"));
+        phone_text(TXT_RADIO, in_duty ? "—" : local_text("监听调度电台: —", "Dispatch radio · —"));
         phone_text(TXT_GUARD, "—");
+        if (in_duty) phone_text(TXT_REVIEW, "—");
         return;
     }
-    if (page == DUTY) { draw_duty(); return; }
+    if (in_duty) { draw_duty(); return; }
     char text[128];
     if (get(PH_ANCHORS) > 0)
         snprintf(text, sizeof text, local_text("%s · 活动:%d", "%s · Active %d"), level_name(), get(PH_ANCHORS));
@@ -148,27 +167,38 @@ static void settings(int key, int delta) {
         }
         case EV_MODE: submit(PH_DISPATCH, !get(PH_DISPATCH)); break;
         case EV_GUARD: submit(PH_GUARD, !get(PH_GUARD)); break;
-        case EV_TEST_ARREST:
-            ask(PH_TEST_ARREST, CHECK_TEST, local_text("测试抓捕~n~将在附近生成警察和无枪嫌犯。", "Arrest test~n~Spawn an officer and an unarmed suspect nearby."));
-            break;
-        case EV_TEST_PURSUIT:
-            ask(PH_TEST_PURSUIT, CHECK_TEST, local_text("测试追捕~n~将在附近生成一辆逃逸车辆。", "Pursuit test~n~Spawn a fleeing vehicle nearby."));
-            break;
         case EV_BACK: phone_page(HOME); break;
     }
 }
 
 void app_init(void) { peo_client_init(PH_APP_VCPD); draw(); }
-void app_tick(double now) { (void)now; if (update_client()) draw(); }
+void app_tick(double now) {
+    if (update_client()) draw();
+    else peo_client_poll(); /* throttled in peo_client, including when the phone is away */
+    (void)now;
+}
 void app_event(int ev) {
-    if (input(ev)) {
+    /* A second confirm can arrive after the desk has already regained focus. */
+    if ((ev == EV_APPLY || ev == EV_ABORT) && (!review.session || review.action != PH_DUTY_SET)) return;
+    if (ev == EV_EQUIP_APPLY || ev == EV_EQUIP_BACK) {
+        if (!review.session || !supply_review() || page != EQUIP) return;
+        ev = ev == EV_EQUIP_APPLY ? EV_APPLY : EV_ABORT;
+    }
+    if (ev == EV_DUTY_RELIEVE) {
+        if (phone_shown() == 1 && page == END_SHIFT && can_relieve() &&
+            phone_now() - review.opened >= 0.35) {
+            peo_client_poll();
+            if (is_current()) submit(PH_DUTY_RELIEVE, review.before.value[PH_DUTY_SELECTED]);
+            leave_review();
+        }
+    } else if (input(ev)) {
         int key = ev & ~PHONE_EV_LEFT;
         int delta = PHONE_EV_IS_LEFT(ev) ? -1 : 1;
         if (ev == PHONE_EV_TAB_R1 && page == HOME) phone_page(SETTINGS);
         else if (ev == PHONE_EV_TAB_L1 && page == SETTINGS) phone_page(HOME);
         else if (page == HOME) home(key, delta);
         else if (page == SETTINGS) settings(key, delta);
-        else if (page == DUTY) duty_event(key, delta);
+        else if (duty_page()) duty_event(key, delta);
     }
     draw();
 }

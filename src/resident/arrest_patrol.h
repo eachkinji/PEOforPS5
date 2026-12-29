@@ -11,7 +11,7 @@ static void remember_cruisers(const PeoFrameCtx *ctx) {
     for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *p = &ctx->peds[i];
         if (!p->is_cop || !p->in_vehicle || p->is_player || p->is_partner || p->is_dead ||
-            !p->ptr || peo_is_cop_in_arrest_session(p->slot) ||
+            !p->ptr || peo_ref_equal(p->ref, ctx->duty_buddy) || peo_is_cop_in_arrest_session(p->slot) ||
             same_ped(p->ref, p->slot) != p->ptr || !peo_ped_is_in_any_vehicle(p->ref)) continue;
         PeoEntityRef car = peo_ped_get_vehicle(p->ref);
         if (!valid_cruiser(ctx, car) ||
@@ -32,6 +32,7 @@ static void remember_cruisers(const PeoFrameCtx *ctx) {
 
 static int patrol_officer(const ArrestSession *s, const PeoFrameCtx *ctx,
                           PeoEntityRef ref, uint32_t slot, int taking) {
+    if (peo_ref_equal(ref, ctx->duty_buddy)) return 0;
     void *ptr = same_ped(ref, slot);
     if (!eligible_actor(ctx, ptr, ref, slot, 1) || peo_ped_is_shooting(ref) ||
         peo_ped_is_in_combat(ref) || peo_ped_is_in_melee(ref) ||

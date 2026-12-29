@@ -10,16 +10,23 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 FB = Path(os.environ["FRUITBASKET_DIR"]).resolve()
 os.environ.update(FRUITBASKET_DIR=str(FB), PYTHONUTF8="1")
-APPS = {"peofpv": "FPV 无人机", "peobodycam": "执法记录仪", "vcpd911": "VCPD", "didihit": "滴滴打人"}
+APPS = {"vcpd911": "VCPD", "didihit": "滴滴打人", "peobodycam": "执法记录仪",
+        "peofpv": "FPV 无人机", "peoradio": "Radio"}
 CAMERA_STATES = {"home": "主页", "pending": "等待收起手机", "offline": "离线", "home_en": "English"}
 TABS = {
+    "peoradio": {"home": "主页", "police": "仅警频", "preview": "字幕预览", "offline": "离线", "home_en": "English"},
     "peofpv": CAMERA_STATES,
     "peobodycam": {"home": "胸前正中", "left_chest": "左胸部", "left": "左肩部", "eyes": "第一人称（双眼）",
                    "effects_off": "关闭滤镜与暗角",
                    "pending": "等待收起手机", "offline": "离线", "home_en": "English"},
     "vcpd911": {"home": "主页", "reference": "四星示例", "active": "有警情",
-                "duty": "执勤", "observe": "随机犯罪", "duty_en": "Police duty", "settings": "警务设置",
-                "confirm": "场景测试", "offline": "离线"},
+                "station": "警局签到", "setup": "执法单位与制服", "duty": "派单", "cases": "警情处置", "checks": "盘查与处置", "callouts": "随机警情",
+                "unit": "警车与搭档", "equip": "警局领装", "buy": "购置装备", "report": "执勤报告",
+                "history": "案情记录", "confirm": "结束执勤",
+                "setup_en": "Shift setup", "duty_en": "Police duty", "cases_en": "Cases", "checks_en": "Checks", "callouts_en": "Callouts",
+                "unit_en": "Unit", "equip_en": "Equipment", "buy_en": "Purchase",
+                "report_en": "Report", "history_en": "History",
+                "settings": "警务设置", "offline": "离线"},
     "didihit": {"home": "主页", "settings": "指定帮派", "random": "随机帮派",
                 "recall": "撤回确认", "offline": "离线", "assembling": "集结",
                 "active": "赶往", "combat": "交火", "transport": "押送", "resolved": "目标已解决",

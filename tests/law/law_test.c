@@ -8,7 +8,6 @@
 #define __attribute__(x)
 #endif
 #include "game_api.h"
-#include "mod_hud_gfx.h"
 #include "mod_callvcpd.h"
 
 static PeoFrameCtx frame;
@@ -20,7 +19,7 @@ static float traffic_car_y;
 static PeoEntityRef traffic_cruiser, cruiser_driver;
 static int parked_queries;
 static int dispatches[16], reports, clears, raises, scanner, tasks, drives, created, removed;
-static int prepare_count, prepare_fault;
+static int prepare_count, prepare_fault, intake_count;
 static int hostile, area_tasks, target_slot, settled, settled_cop, recovery;
 static int busy, seat_free, models_released, cars_released, canceled, gave_up_ped, valid_world;
 static uint32_t color, crime;
@@ -34,13 +33,28 @@ PeoEntityRef mod_callvcpd_anchor_at(unsigned index, PeoVec3 *center) {
     *center = (PeoVec3){0};
     return anchor && !index ? (PeoEntityRef){100, (uint32_t)anchor} : (PeoEntityRef){0};
 }
+static PeoEntityRef shield_removed;
+static PeoEntityRef shield_reaction_owner;
+static unsigned shield_reaction_calls, shield_strong_calls;
 static int shield_ignore, shield_suppress, shield_action, shield_clears;
 static int mock_gang_active;
 int mod_gang_hit_is_active(void) { return mock_gang_active; }
 void peo_player_clear_wanted(PeoEntityRef ref) { (void)ref; ++shield_clears; }
-void peo_law_set_all_police_ignore_ped(PeoEntityRef ped, int ignore) { (void)ped; shield_ignore = ignore; }
-void peo_law_suppress_reactions_to_ped(PeoEntityRef ped, int suppress) { (void)ped; shield_suppress = suppress; }
-void peo_law_set_wanted_action_ignored(PeoEntityRef ped, int ignore) { (void)ped; shield_action = ignore; }
+void peo_law_set_all_police_ignore_ped(PeoEntityRef ped, int ignore) {
+    if (!ignore) shield_removed = ped;
+    shield_ignore = ignore;
+    ++shield_strong_calls;
+}
+void peo_law_suppress_reactions_to_ped(PeoEntityRef ped, int suppress) {
+    shield_reaction_owner = ped;
+    shield_suppress = suppress;
+    ++shield_reaction_calls;
+}
+void peo_law_set_wanted_action_ignored(PeoEntityRef ped, int ignore) {
+    (void)ped;
+    shield_action = ignore;
+    ++shield_strong_calls;
+}
 static void disperse(PeoEntityRef ref, PeoVec3 dest) {
     ++warnings;
     warned = ref;
@@ -55,6 +69,7 @@ typedef struct MockPed {
     int stars, armed, shooting, spotted, knocked, damaged_by, nonhuman, fleeing, forbidden;
     int occluded, fighting, interior;
     int crew, melee_weapon, jacking;
+    int observed_action, stolen, plate_checks;
     int native_case, stunned, ragdoll, getting_up;
     int initial_report_mode;
     int arresting, task_clears;
@@ -155,11 +170,6 @@ static int spawn_poll(PeoAsyncPedSpawn *r, PeoEntityRef *ref, void **ptr) {
 static uint32_t styles[128];
 static uint32_t modifiers[128];
 static float radii[128];
-static unsigned stars_shown[PEO_HUD_WANTED_ROWS];
-void mod_hud_gfx_set_wanted(unsigned stars, unsigned count) {
-    assert(stars >= 1 && stars <= PEO_HUD_WANTED_ROWS && count <= PEO_MAX_SCANNED_PEDS);
-    stars_shown[stars-1] = count;
-}
 static int add_circle(uint32_t style, PeoVec3 pos, float radius) {
     if (refused_circles) { --refused_circles; return 0; }
     ++created;
@@ -226,7 +236,7 @@ static int prepare_law(MockPed *m) {
         ++officer_submit;
     }
     ++prepare_count;
-    if (prepare_fault == 1) return 0;
+    if (prepare_fault == 1 || prepare_fault == 17) return 0;
     if (prepare_fault == 2) ++m->p->ref.hi;
     if (prepare_fault == 3) ++entities[3].p->ref.hi;
     if (prepare_fault == 4) m->incident = 199;
@@ -291,6 +301,7 @@ int peo_hud_try_notice(const char *text) {
 #define peo_is_cop_in_arrest_session(slot) (g_peo_shared_arrests[0].active && g_peo_shared_arrests[0].cop_slot == (slot))
 #define peo_is_suspect_in_arrest_session(slot) (g_peo_shared_arrests[0].active && g_peo_shared_arrests[0].suspect_slot == (slot))
 #define peo_get_c4a(slot) mock_c4a(slot)
+#define peo_get_c40(slot) (prepare_fault == 17 ? NULL : &entities[(slot)])
 #define peo_c4a_get_incident_id(ptr) incident_id(ptr)
 #define peo_c4a_get_wanted_level(ptr) wanted_level(ptr)
 #define peo_c4a_get_jurisdiction(ptr) (((MockPed *)(ptr))->jurisdiction)
@@ -299,7 +310,11 @@ int peo_hud_try_notice(const char *text) {
 #define peo_c4a_can_arrest(ptr) (!((MockPed *)(ptr))->forbidden)
 #define peo_ensure_npc_law_components(ptr) prepare_law(ptr)
 #define peo_submit_report_crime(r,pos,hash) do { \
-    assert(recovery == 1 && (r).lo == 2 && (hash) == 123 && (pos).y == 2); ++recovery; \
+    if ((hash) == PEO_CRIME_DISCHARGE_GUN) { \
+        assert((r).lo == 2 && (pos).y == 2); ++intake_count; \
+    } else { \
+        assert(recovery == 1 && (r).lo == 2 && (hash) == 123 && (pos).y == 2); ++recovery; \
+    } \
 } while (0)
 #define peo_raise_wanted(ptr,level) raise_stars((MockPed *)(ptr),(level))
 /* 旧用例允许无模拟回执时模拟派警成功。设定 native_case 后严格核对实际编号。 */
@@ -374,7 +389,7 @@ static unsigned task_blocked_slot;
 #define peo_blip_remove(h) (assert(circle_live[h]), circle_live[h]=0, ++removed)
 #define peo_blip_set_coords(h,pos) (assert(circle_live[h]), blip_pos=circle_pos[h]=(pos))
 #define peo_blip_remove_modifier(h,key) do { if (modifiers[(h)] == (key)) modifiers[(h)] = 0; } while (0)
-#define peo_blip_add_modifier(h,key) (assert((key) == PEO_BLIP_MOD_BLUE), modifiers[(h)] = color = (key))
+#define peo_blip_add_modifier(h,key) (assert((key) == PEO_BLIP_MOD_BLUE || (key) == PEO_BLIP_MOD_YELLOW), modifiers[(h)] = color = (key))
 #define peo_rand_u32() 1U
 #define peo_rand_range(lo,hi) ((lo)+(hi)-(hi))
 #define peo_pick_loaded_civilian_model(ctx) 1ULL
@@ -436,28 +451,40 @@ static void raise_stars(MockPed *p, int stars) {
 #include "patrol_progress.c"
 #include "mod_police_ai.c"
 #include "mod_pursuit.c"
+#undef peo_path_closest_veh_node
+static int allow_duty_node;
+static int duty_node(PeoVec3 pos, PeoVec3 *out, float *heading) {
+    *out = pos;
+    *heading = 0;
+    return allow_duty_node;
+}
+#define peo_path_closest_veh_node duty_node
+#include "../duty_dependencies.h"
+#include "duty_dispatch.c"
 #include "mod_duty.c"
+#undef peo_path_closest_veh_node
+#define peo_path_closest_veh_node(pos,out,hdg) 0
 static int ambient_story, ambient_scripted;
 int peo_mission_active(void) { return ambient_story; }
 int peo_ped_is_ambient(PeoEntityRef ref) { return ref.lo != (unsigned)ambient_scripted; }
 uint32_t peo_ped_get_default_rel_group(PeoEntityRef ref) { return PEO_REL_CIVMALE; }
 int peo_ped_is_phone_active(PeoEntityRef ref) { return 0; }
 uint32_t mod_arrest_active_count(void) { return g_peo_shared_arrests[0].active; }
-#include "mod_ambient_crime.c"
 
 static void reset(void) {
     paired_sight_calls = 0;
     memset(witness_space, 0, sizeof(witness_space));
     invalidated_slot = invalidate_at_space = witness_damage = officer_submit = 0;
-    mod_ambient_crime_reset();
     ambient_story = ambient_scripted = 0;
-    mod_duty_reset();
-    duty_phone_busy = duty_gang_call = 0;
+    peo_law_release_player_shield(&frame);
+    mod_duty_reset(NULL);
+    mod_callouts_reset(NULL);
+    allow_duty_node = duty_phone_busy = duty_gang_call = 0;
     task_blocked_slot = 0;
     report_hud_busy = report_notices = 0;
     report_chinese = 1;
     last_report_notice = NULL;
-    prepare_count = prepare_fault = 0;
+    prepare_count = prepare_fault = intake_count = 0;
     car_speed = 3.f;
     traffic_car_y = 16.f;
     traffic_cruiser = cruiser_driver = (PeoEntityRef){0};
@@ -488,6 +515,7 @@ static void reset(void) {
     memset(styles, 0, sizeof(styles));
     memset(modifiers, 0, sizeof(modifiers));
     shield_ignore = shield_suppress = shield_action = shield_clears = 0;
+    shield_reaction_calls = shield_strong_calls = 0;
     mock_gang_active = 0;
     mock_gang_order_id = 0;
     scanner = reports = clears = raises = tasks = drives = created = removed = refused_circles = 0;
@@ -507,7 +535,6 @@ static void tick(uint32_t advance) {
     frame.now_ms += advance;
     peo_law_frame_begin(&frame);
     mod_police_ai_tick(&frame);
-    mod_ambient_crime_tick(&frame);
     mod_npc_crime_tick(&frame);
     mod_pursuit_tick(&frame);
 }
@@ -779,6 +806,7 @@ static void test_manual_snapshot_restore(void) {
     peo_law_restore_targets(&frame);
     assert(frame.ped_count == 1);
     --p->ref.hi;
+    frame.player_on_duty=1; /* confirmed player sight requires a shift */
     entities[2].on_screen = 1;
     p->pos.y = 206;
     wanted(2, 2, PEO_INCIDENT_NONE);
@@ -801,7 +829,7 @@ static void test_manual_snapshot_restore(void) {
     page.cfg.law_last_seen_search = 0;
     p->pos.y = 220;
     tick(600);
-    assert(blip_pos.y == 208 && updated_pos.y == 220);
+    assert(blip_pos.y == 208 && updated_pos.y == 208);
     puts("PASS manual target after camera close, actor generation, distant sight and independent map");
 }
 
@@ -860,7 +888,7 @@ static void test_dispatch_and_radio_boundaries(void) {
     assert(scanner);
     tick(6000U - LAW_REINFORCE_GAP_MS - LAW_DISPATCH_RETRY_MS);
     dispatch_radio_tick(&frame, 0);
-    assert(!scanner); /* neither first dispatch retry nor backup extends the hold */
+    assert(scanner); /* Individual warrant survives a missing global incident count. */
     tick(LAW_REINFORCE_GAP_MS);
     assert(!peo_law_reinforce(&frame, p->ref, p->pos) && dispatches[2] == 2);
     puts("PASS queued first dispatch preserves the only backup and radio remains independent");
@@ -1046,6 +1074,7 @@ static void test_released_case_owner(void) {
         add(3, 6, 0);
         mod_npc_crime_tick(&frame);
         assert(created == 1 && blip_pos.y == 2);
+        frame.player_on_duty=1;
         entities[2].on_screen = entities[2].spotted = 1;
         p->pos.y = 23;
         if (missing) frame.ped_count = 1;
@@ -1289,45 +1318,81 @@ static void test_direct_sight_and_handoff(void) {
     puts("PASS unseen damage, direct sight, player distance, threat and snapshot loss");
 }
 
-static void test_single_ring_and_stars(void) {
+static void test_single_ring_and_external_cases(void) {
     reset();
+    uint8_t level, visible;
+    assert(!mod_npc_crime_external(&frame, -1, &level, &visible));
+    assert(!mod_npc_crime_external(&frame, frame.ped_count, &level, &visible));
+    assert(!mod_npc_crime_external(&frame, 1, &level, &visible));
     for (int i = 1; i <= 5; ++i) {
         wanted(2, i, 555);
         tick(50);
-        assert(created == 1 && !removed && circle_live[1]);
-        assert(styles[1] == PEO_BLIP_STYLE_RADIUS && modifiers[1] == PEO_BLIP_MOD_BLUE);
-        assert(radii[1] == 22.5f);
-        for (int k = 1; k <= 5; ++k) assert(stars_shown[k-1] == (unsigned)(k == i));
+        assert(!created && !removed); /* Stars alone give no location. */
+        assert(mod_npc_crime_external(&frame, 1, &level, &visible));
+        assert(level == i && !visible);
         assert(!g_blips[0].spotted);
     }
     for (int i = 3; i <= 6; ++i) {
         add(i, (float)(7-i)*0.4f, 0);
         wanted(i, i-2, 555+i);
     }
+    frame.player_on_duty = 1;
+    for (int i = 2; i <= 6; ++i) entities[i].on_screen = 1;
     tick(50);
-    for (int i = 0; i < 5; ++i) assert(stars_shown[i] == 1);
+    assert(created == 5 && !removed && circle_live[1]);
+    assert(styles[1] == PEO_BLIP_STYLE_RADIUS && modifiers[1] == PEO_BLIP_MOD_BLUE);
+    assert(radii[1] == 22.5f);
+    frame.player_on_duty = 0;
+    for (int i = 2; i <= 5; ++i) {
+        assert(mod_npc_crime_external(&frame, i, &level, &visible));
+        assert(level == i-1);
+    }
     assert(created - removed == 5 && !warnings);
     entities[3].p->is_dead = 1;
     entities[4].p->is_cuffed = 1;
     tick(50);
-    assert(!stars_shown[0] && !stars_shown[1] && created - removed == 3);
-    for (int i = 2; i < 5; ++i) assert(stars_shown[i] == 1);
+    assert(created - removed == 3);
+    assert(!mod_npc_crime_external(&frame, 2, &level, &visible));
+    assert(!mod_npc_crime_external(&frame, 3, &level, &visible));
+    entities[5].p->is_being_arrested = 1;
+    assert(!mod_npc_crime_external(&frame, 4, &level, &visible));
     page.cfg.crime_wanted_blip_enabled = 0;
     tick(50);
     assert(created == removed && !warnings);
-    for (int i = 0; i < 5; ++i) assert(!stars_shown[i]);
+    assert(mod_npc_crime_external(&frame, 5, &level, &visible) && level == 4);
+    peo_law_note_sighting(entities[6].p);
+    assert(mod_npc_crime_external(&frame, 5, &level, &visible) && visible);
+    assert(created == removed); /* A radio read cannot create a map marker. */
+    g_peo_shared_arrests[0] = (PeoSharedArrestSlot){
+        .active=1, .suspect_slot=6, .suspect_ref=entities[6].p->ref
+    };
+    assert(!mod_npc_crime_external(&frame, 5, &level, &visible));
+    g_peo_shared_arrests[0].active = 0;
+    entities[6].p->is_partner = 1;
+    assert(!mod_npc_crime_external(&frame, 5, &level, &visible));
+    wanted(1, 4, 200);
+    assert(!mod_npc_crime_external(&frame, 0, &level, &visible));
+    reset();
+    peo_law_frame_begin(&frame);
+    PeoPedSnap *p = entities[2].p;
+    assert(peo_law_report(&frame, p->ref, p->pos, 123, 1, 1));
+    wanted(2, 1, 812);
+    tick(50);
+    assert(peo_law_case_owned(p->ref, 812));
+    assert(!mod_npc_crime_external(&frame, 1, &level, &visible));
     reset();
     page.cfg.crime_blip_radius = 43.f;
+    frame.player_on_duty = entities[2].on_screen = 1;
     wanted(2, 1, 555);
     tick(50);
     assert(created == 1 && radii[1] == 30.f && modifiers[1] == PEO_BLIP_MOD_BLUE);
     --frame.ped_count;
     tick(50);
     tick(1499);
-    assert(circle_live[1] && !removed && stars_shown[0] == 1);
+    assert(circle_live[1] && !removed && !mod_npc_crime_external(&frame, 1, &level, &visible));
     tick(1);
-    assert(removed == 1 && !circle_live[1] && !stars_shown[0]);
-    puts("PASS single blue core ring, five independent star counts, missing grace and cleanup");
+    assert(removed == 1 && !circle_live[1]);
+    puts("PASS external cases independent of map, blue ring stability, missing grace and cleanup");
 }
 
 static void test_spot_and_map(void) {
@@ -1707,11 +1772,11 @@ static void test_external_police_sight(void) {
         assert(!mod_pursuit_active_count() && !dispatches[2] && !raises);
         PeoPedSnap *cop = add(3, 12, 1); /* Facing away. */
         tick(250);
-        assert(created == 1 && !g_blips[0].spotted && !mod_pursuit_active_count());
+        assert(!created && !mod_pursuit_active_count());
         cop->pos.y = 0;
         entities[3].occluded = 2;
         tick(250);
-        assert(created == 1 && !g_blips[0].spotted && !mod_pursuit_active_count());
+        assert(!created && !mod_pursuit_active_count());
         entities[3].occluded = 0;
         frame.player_pos.x = 500;
         tick(250);
@@ -1914,50 +1979,6 @@ static void test_owned_driver_activity(void) {
     puts("PASS owned driver completes full five-star ladder beyond six minutes, expires after losing contact");
 }
 
-static void test_spawn(void) {
-    reset();
-    assert(mod_pursuit_spawn_test(&frame));
-    assert(!mod_pursuit_spawn_test(&frame));
-    busy = 1;
-    tick(100);
-    tick(100);
-    assert(g_test.stage == TEST_REQUEST_DRIVER);
-    busy = 0;
-    tick(400);
-    tick(100);
-    assert(g_test.stage == TEST_CHECK_SEAT && !reports);
-    tick(1500);
-    assert(!reports && cars_released == 1 && models_released == 1 && gave_up_ped == 1);
-    assert(mod_pursuit_spawn_test(&frame));
-    tick(100);
-    tick(100);
-    frame.mission_suspended = 1;
-    tick(100);
-    assert(canceled == 1 && cars_released == 2 && models_released == 2);
-    frame.mission_suspended = 0;
-    assert(mod_pursuit_spawn_test(&frame));
-    tick(100);
-    tick(100);
-    tick(100);
-    seated = entities[2].p->ref;
-    entities[2].vehicle = car;
-    tick(100);
-    assert(reports == 1 && drives == 1 && cars_released == 2 && gave_up_ped == 1);
-    wanted(2, 2, 902);
-    entities[2].spotted = 1;
-    tick(250);
-    tick(5000);
-    assert(dispatches[2] == 2 && cars_released == 2 && gave_up_ped == 1);
-    mod_pursuit_shutdown(&frame);
-    assert(cars_released == 3 && gave_up_ped == 2);
-    reset();
-    assert(mod_pursuit_spawn_test(&frame));
-    busy = 1;
-    tick(100);
-    tick(8000);
-    assert(!reports && !g_test.stage && cars_released == 1 && models_released == 1);
-}
-
 static void test_witnessed_escalation(void) {
     PeoPedSnap *p = report_case(1);
     add(3, 5, 1);
@@ -2158,8 +2179,8 @@ static void test_current_witnesses(void) {
 #include "cordon_cases.h"
 #include "crime_boundary_cases.h"
 #include "traffic_cases.h"
+#include "driving_cases.h"
 #include "duty_witness_cases.h"
-#include "ambient_cases.h"
 #include "witness_cases.h"
 #include "peo_witness_cases.h"
 
@@ -2180,12 +2201,15 @@ static void test_player_sight_and_native_blip_cleanup(void) {
     tick(0);
     assert(reports == 0);
 
-    /* 已立案通缉后，无警员目击时只要在玩家视野内就保持 PEO_SIGHT_PLAYER */
+    /* 自由玩家看到嫌犯不能挪动警戒圈。在勤并且视线畅通才算警方目击。 */
     wanted(2, 2, 701);
     entities[2].shooting = 0;
     entities[2].spotted = 0;
     entities[2].on_screen = 1;
+    assert(peo_law_sight_source(&frame, entities[2].p) == PEO_SIGHT_NONE);
+    frame.player_on_duty=1;
     assert(peo_law_sight_source(&frame, entities[2].p) == PEO_SIGHT_PLAYER);
+    tick(300);
     entities[2].on_screen = 0;
     assert(peo_law_sight_source(&frame, entities[2].p) == PEO_SIGHT_NONE);
 
@@ -2309,6 +2333,12 @@ static void test_player_cordon_shield(void) {
     peo_law_update_player_shield(&frame);
     assert(shield_ignore == 1);
 
+    /* Releasing an old shift must never clear flags on the next character. */
+    PeoFrameCtx switched = frame;
+    switched.player_ref = entities[2].p->ref;
+    peo_law_release_player_shield(&switched);
+    assert(peo_ref_equal(shield_removed, frame.player_ref) && !shield_ignore);
+    peo_law_update_player_shield(&frame);
     /* 4. 玩家角色切换 -> 旧角色标志被释放且重置 */
     entities[1].p->ref.hi += 1U;
     frame.player_ref = entities[1].p->ref;
@@ -2392,21 +2422,31 @@ static void test_hold_attack_identity(void) {
 
 #include "pursuit_cases.h"
 #include "duty_cases.h"
+#include "duty_shield_cases.h"
 #include "evidence_cases.h"
 #include "firearm_cases.h"
 #include "witnessed_raise_cases.h"
 #include "group_cases.h"
 #include "native_response_cases.h"
 #include "patrol_progress_cases.h"
+#include "intake_cases.h"
+#include "report_gap_cases.h"
+#include "fire_exchange_cases.h"
 
 int main(void) {
+    test_fire_exchange();
+    test_repeated_fire_witness();
+    test_witness_snapshot_gaps();
+    test_no_receipt_release();
+    test_pending_evidence_priority();
+    test_intake_cases();
     test_patrol_progress_cases();
     test_native_response_cases();
     test_evidence_cases();
     test_firearm_cases();
     test_witnessed_raise_cases();
-    test_ambient_cases();
     test_player_duty();
+    test_duty_shield();
     test_pursuit_cases();
     test_hold_attack_identity();
     test_reuse_after_unbound_expiry();
@@ -2426,6 +2466,7 @@ int main(void) {
     test_police_assignment();
     test_cordon_entry();
     test_traffic_cases();
+    test_driving_cases();
     test_duty_witness_cases();
     test_released_case_owner();
     test_last_seen();
@@ -2438,7 +2479,7 @@ int main(void) {
     test_reinforcement();
     test_cuffed_transport();
     test_native_escort_transport();
-    test_single_ring_and_stars();
+    test_single_ring_and_external_cases();
     test_spot_and_map();
     test_expiry_and_cordon();
     test_crimes();
@@ -2447,7 +2488,6 @@ int main(void) {
     test_pursuit();
     test_owned_driver_activity();
     test_owned_case_suspension();
-    test_spawn();
     test_group_cases();
     puts("law tests passed");
     return 0;

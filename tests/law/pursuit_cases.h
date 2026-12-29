@@ -1,5 +1,6 @@
 /* Run the shared ledger and the pursuit state machine with the same mock world. */
 static void support_step(unsigned ms) {
+    frame.player_on_duty = 1; /* These requests depend on a police eyewitness. */
     frame.now_ms += ms;
     peo_law_frame_begin(&frame);
     mod_pursuit_tick(&frame);
@@ -108,6 +109,7 @@ static void test_untracked_support(void) {
 static void test_pursuit_cases(void) {
     test_untracked_support();
     PeoPedSnap *p = report_case(2);
+    frame.player_on_duty = 1;
     page.cfg.vcpd_max_reinforce = 10; /* finite user-selected budget */
     entities[2].on_screen = 1; /* player only, no nearby cop or native sight */
     p->in_vehicle = 1;
@@ -144,6 +146,7 @@ static void test_pursuit_cases(void) {
     /* The pursuit-specific cap must survive retirement of the tracking slot.
      * Ordinary backup remains possible under the shared case cap. */
     p = report_case(2);
+    frame.player_on_duty = 1;
     page.cfg.pursuit_max_requests = 1;
     entities[2].on_screen = entities[2].fleeing = 1;
     tick(0);
@@ -164,7 +167,7 @@ static void test_pursuit_cases(void) {
      * pursuit track retires, including a frame outside the bounded snapshot. */
     for (int missing = 0; missing <= 1; ++missing) {
         p = report_case(2);
-        entities[2].on_screen = 1;
+        frame.player_on_duty = entities[2].on_screen = 1;
         tick(0);
         if (missing) --frame.ped_count;
         tick(LAW_MAX_REPORT_MS);

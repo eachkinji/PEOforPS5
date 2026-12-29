@@ -224,6 +224,8 @@ static void update_language(uint32_t now) {
 #define PEO_OWN_PED_CACHE 64U
 typedef struct OwnedPed { PeoEntityRef ref, owner; } OwnedPed;
 static OwnedPed own_peds[PEO_OWN_PED_CACHE];
+static PeoEntityRef wardrobe_source;
+static void invalidate_ped_samples(PeoEntityRef ref, int keep_arrest);
 static unsigned own_next;
 
 static void remember_owned_ped(PeoEntityRef ref, PeoEntityRef owner) {
@@ -231,6 +233,7 @@ static void remember_owned_ped(PeoEntityRef ref, PeoEntityRef owner) {
 }
 
 static void forget_owned_ped(PeoEntityRef ref) {
+    if (peo_ref_equal(wardrobe_source, ref)) wardrobe_source = (PeoEntityRef){0};
     for (unsigned i = 0; i < PEO_OWN_PED_CACHE; ++i) {
         if (peo_ref_equal(own_peds[i].ref, ref)) own_peds[i] = (OwnedPed){0};
     }
@@ -619,6 +622,43 @@ static struct {
 
 /* 主快照、相机、定向复查与生成确认共用同一身份校验。原生查询可能跨过
  * 角色离车、归还或回收，前后的地址、类型与完整槽号必须同时一致。 */
+/* PPSA38500 01.002.001, component 7. A page contains three item records.
+ * Keep all transient component and page accesses under the snapshot lock.
+ * See PedSwitcher core.c, pieces(), for this game's wardrobe field layout. */
+int peo_worn_items(PeoEntityRef ref, PeoWearable *items, unsigned capacity) {
+    if (!peo_ref_valid(ref) || !items || !capacity) return 0;
+    int result = 0;
+    native_lock_take();
+    void *ped = peo_resolve_entity_ref(&ref);
+    if (!peo_ptr_ok(ped) || ((const uint8_t *)ped)[OFF_ENTITY_TYPE_BYTE] != 3U) goto done;
+    uint32_t slot = peo_entity_slot(ped);
+    if ((slot & 0x3e0000U) != 0x60000U) goto done;
+    const uint32_t width = *(const uint32_t *)(uintptr_t)PS5_VA(PS5_RVA_ECS_COMP_STRIDE);
+    const uint16_t *indices = *(const uint16_t **)(uintptr_t)PS5_VA(PS5_RVA_ECS_INDEX_TABLE);
+    typedef struct { const uint8_t *data; uint64_t size; } ComponentPool;
+    const ComponentPool *pools = *(const ComponentPool **)(uintptr_t)PS5_VA(PS5_RVA_ECS_POOL_TABLE);
+    if (width <= 7 || width > 4096 || !peo_ptr_ok(indices) || !peo_ptr_ok(pools)) goto done;
+    uint16_t index = indices[(slot & 0x1ffffU) * width + 7U];
+    const ComponentPool pool = pools[7];
+    if (index == UINT16_MAX || !peo_ptr_ok(pool.data) || pool.size < 0x170 || pool.size > 0x100000) goto done;
+    const uint8_t *look = pool.data + index * pool.size;
+    const unsigned count = *(const uint32_t *)(look + 0x160);
+    if (!count || count > capacity || count > 128 || 0x168 + ((count + 2)/3)*8 > pool.size) goto done;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *page = ((const uint8_t *const *)(look + 0x168))[i/3];
+        if (!peo_ptr_ok(page)) goto done;
+        const uint8_t *row = page + 0x28 * (i % 3);
+        const uint8_t *meta = *(const uint8_t *const *)row;
+        const uint64_t *key = *(const uint64_t *const *)(row + 8);
+        if (!peo_ptr_ok(meta) || !peo_ptr_ok(key)) goto done;
+        items[i] = (PeoWearable){*key, *(const uint32_t *)(meta + 0x54)};
+    }
+    if (peo_resolve_entity_ref(&ref) == ped && slot == peo_entity_slot(ped)) result = (int)count;
+done:
+    native_lock_drop();
+    return result;
+}
+
 enum SnapshotSource { SNAP_FRAME, SNAP_CAMERA, SNAP_REPORTED, SNAP_SPAWN };
 enum SnapshotResult { SNAP_EXCLUDED, SNAP_INCLUDED, SNAP_WITNESS_ONLY };
 static int same_ped_locked(PeoEntityRef ref, void *ped, uint32_t slot) {
@@ -638,7 +678,7 @@ int peo_ped_snapshot_current(const PeoPedSnap *p) {
 static int read_ped_snapshot(const PeoFrameCtx *ctx, PeoEntityRef ref, PeoPedSnap *out,
                              enum SnapshotSource source, const void *expected, uint32_t expected_slot) {
     *out = (PeoPedSnap){.incident_id = PEO_INCIDENT_NONE};
-    if (!peo_ref_valid(ref)) return 0;
+    if (!peo_ref_valid(ref) || peo_ref_equal(ref, wardrobe_source)) return 0;
     native_lock_take();
     void *ped = peo_resolve_entity_ref(&ref);
     uint32_t slot = peo_ptr_ok(ped) && ((const uint8_t *)ped)[OFF_ENTITY_TYPE_BYTE] == 3U
@@ -1005,7 +1045,8 @@ static int spawned_ped_matches(const PeoAsyncPedSpawn *req, const PeoPedSnap *pe
     if (peo_ref_equal(req->owner, ped->ref) || ped->is_being_arrested || ped->wanted_score > 0 ||
         (ped->incident_id && ped->incident_id != PEO_INCIDENT_NONE) ||
         !ped->slot || !ped->ptr || ped->is_player || ped->is_partner || ped->is_dead ||
-        ped->is_cop || ped->is_cuffed || ped->in_vehicle || ped->wanted_level ||
+        (!!ped->is_cop != (req->tag == PEO_DUTY_BUDDY_TAG || req->tag == PEO_UNIFORM_TAG)) ||
+        ped->is_cuffed || ped->in_vehicle || ped->wanted_level ||
         peo_is_virtual_anchor_slot(ped->slot) || peo_is_gang_member_slot(ped->slot) ||
         peo_is_suspect_in_arrest_session(ped->slot)) return 0;
     /* 地面编队独立集合点相隔至少 2.9 米。保留全池、唯一新角色、模型和身份核对。 */
@@ -1131,7 +1172,11 @@ int peo_async_ped_poll(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx,
     uint32_t group = peo_ped_get_default_rel_group(match.ref);
     if (group == PEO_REL_CIVMALE || group == PEO_REL_CIVFEMALE)
         g_last_good_civ_model = req->model_key;
-    remember_owned_ped(match.ref, ctx->player_ref);
+    if (req->tag == PEO_UNIFORM_TAG) {
+        /* A wardrobe model must never be a witness, backup or camera candidate. */
+        invalidate_ped_samples(match.ref, 0);
+        wardrobe_source = match.ref;
+    } else remember_owned_ped(match.ref, ctx->player_ref);
     if (out_ref) *out_ref = match.ref;
     if (out_ptr) *out_ptr = match.ptr;
     return finish_ped_request(req, 1);
@@ -1399,6 +1444,9 @@ static void invalidate_ped_samples(PeoEntityRef ref, int keep_arrest) {
             if (peo_ref_equal(s_camera_extra[i].ref, ref)) s_camera_extra[i] = removed;
         }
     }
+    if (ctx->witness_cops == s_witness_cops)
+        for (int i = 0; i < ctx->witness_cop_count; ++i)
+            if (peo_ref_equal(s_witness_cops[i].ref, ref)) s_witness_cops[i] = removed;
 }
 
 void peo_ent_delete(PeoEntityRef ref) {
@@ -1602,6 +1650,32 @@ int peo_ped_is_in_any_vehicle(PeoEntityRef ref) {
 PeoEntityRef peo_ped_get_vehicle(PeoEntityRef ref) {
     uint64_t args[3] = { ref.lo, ref.hi, 0 };
     return peo_nat_ref(NAT_PED_GET_VEHICLE_PED_IS_USING, args, 3);
+}
+
+/* Read the player's current vehicle only. Do not infer a station from a
+ * nearby car or from the station previously selected in the radio wheel. */
+PeoRadioTuning peo_car_radio(PeoEntityRef player) {
+    PeoRadioTuning t = {0};
+    if (!peo_ref_valid(player) || !peo_ped_is_in_any_vehicle(player)) return t;
+    PeoEntityRef car = peo_ped_get_vehicle(player);
+    if (!peo_ref_valid(car) || !peo_ent_exists(car) ||
+        (peo_nat_u32(NAT_AUDIO_IS_RADIO_RETUNING, NULL, 0) & 255u)) return t;
+    uint64_t on[] = {car.lo, car.hi, 0};
+    if (!(peo_nat_u32(NAT_AUDIO__IS_ENTITY_RADIO_ON, on, 3) & 255u)) return t;
+    uint64_t a[] = {car.lo, car.hi};
+    uint32_t station = peo_nat_u32(NAT_AUDIO__GET_ENTITY_RADIO_STATION, a, 2);
+    if (!station || station == 0x077E9145u || station == UINT32_MAX) return t;
+    t.station = station;
+    uint64_t song[] = {car.lo, car.hi}, artist[] = {car.lo, car.hi};
+    t.title = peo_nat_u32(NAT_AUDIO__FIND_ENTITY_RADIO_SONG_TEXT, song, 2);
+    t.artist = peo_nat_u32(NAT_AUDIO__FIND_ENTITY_RADIO_ARTIST_TEXT, artist, 2);
+    uint64_t time_arg[] = {station}, duration_arg[] = {station};
+    float pos = peo_nat_f32(NAT_AUDIO__GET_CURRENT_TRACK_TIME, time_arg, 1);
+    float len = peo_nat_f32(NAT_AUDIO__GET_CURRENT_TRACK_DURATION, duration_arg, 1);
+    /* Reject NaN, negative and oversized values before conversion. */
+    if (pos >= 0.f && pos < 86400.f) t.position_ms = (uint32_t)(pos * 1000.f + .5f);
+    if (len > 0.f && len < 86400.f) t.duration_ms = (uint32_t)(len * 1000.f + .5f);
+    return t;
 }
 
 PeoEntityRef peo_ped_get_melee_target(PeoEntityRef ref) {
@@ -1866,6 +1940,8 @@ static uint8_t task_stage(void) {
 
 static int task_authorize(PeoEntityRef ped, uint8_t stage, int commit) {
     if (!peo_ref_valid(ped)) return 0;
+    if (g_current_frame && peo_ref_equal(ped, g_current_frame->duty_buddy) &&
+        stage != PEO_STAGE_DUTY && stage != PEO_STAGE_SHUTDOWN) return 0;
     if (stage != PEO_STAGE_ARREST && stage != PEO_STAGE_SHUTDOWN) {
         for (unsigned i = 0; i < PEO_MAX_ARREST_SLOTS; ++i) {
             const PeoSharedArrestSlot *s = &g_peo_shared_arrests[i];
@@ -2488,6 +2564,14 @@ int peo_speech_play_remote_forced(PeoVec3 pos, uint32_t voice_hash,
     void *global_ent = (void *)(uintptr_t)PS5_VA(PS5_RVA_GLOBAL_AUD_ENT);
     return speech_submit_engine_req(global_ent, &pos, voice_hash, context_hash,
                                     params_hash ? params_hash : PEO_SPEECH_PARAMS_FORCE_FRONTEND);
+}
+
+uint32_t peo_active_speech_context(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return 0;
+    uint64_t voice[2] = { ped.lo, ped.hi };
+    if (!peo_nat_bool(NAT_AUDIO_IS_ANY_SPEECH_PLAYING, voice, 2)) return 0;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    return peo_nat_u32(NAT_AUDIO__GET_PLAYING_SPEECH_CONTEXT, args, 2);
 }
 
 int peo_speech_is_ped_playing(PeoEntityRef ped) {
@@ -3122,7 +3206,7 @@ void peo_weapon_give_basic_loadout(PeoEntityRef ped) {
     peo_nat_void(NAT_WEAPON__GIVE_WEAPON_COLLECTION_TO_PED, args, 4);
 }
 
-int peo_weapon_give_to_ped(PeoEntityRef ped, uint32_t weapon_hash, int ammo) {
+int peo_weapon_give_finite(PeoEntityRef ped, uint32_t weapon_hash, int ammo) {
     if (!peo_ref_valid(ped) || !weapon_hash) return 0;
 
     uint32_t slot = 0U;
@@ -3137,6 +3221,11 @@ int peo_weapon_give_to_ped(PeoEntityRef ped, uint32_t weapon_hash, int ammo) {
     if (!ok) return 0;
 
     peo_weapon_select(ped, weapon_hash);
+    return 1;
+}
+
+int peo_weapon_give_to_ped(PeoEntityRef ped, uint32_t weapon_hash, int ammo) {
+    if (!peo_weapon_give_finite(ped, weapon_hash, ammo)) return 0;
     if (ammo > 0) {
         uint64_t iargs[3] = { ped.lo, ped.hi, 1ULL };
         peo_nat_void(NAT_WEAPON__SET_PED_INFINITE_AMMO_ALL, iargs, 3);
