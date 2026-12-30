@@ -4,17 +4,19 @@
 #include "peo_gang_factions.h"
 
 typedef struct {
-    unsigned id,total,active;
+    unsigned id,total,active,held,killed;
 } RadioSide;
 typedef struct {
     uint32_t key, next_id, changed[PEO_RADIO_PERSON_CAP], id[PEO_RADIO_PERSON_CAP];
-    unsigned total,active,foot,vehicles,lost,stars[5];
+    unsigned total,active,held,killed,foot,vehicles,lost,stars[5];
     RadioSide team[2];
     unsigned large,settling,rows,index[4],page,pages;
     uint32_t settle_ms,page_ms;
 } RadioRoster;
 
 static RadioRoster roster;
+
+static int vr_person_out(const PeoRadioPerson *p) { return p->custody || p->killed; }
 
 static uint32_t vr_key(const PeoRadioCase *c) {
     return c->key?c->key:(c->count?c->people[0].incident:0);
@@ -34,7 +36,7 @@ static int vr_related(const PeoRadioCase *a,const PeoRadioCase *b) {
 }
 static int vr_person_change(const PeoRadioPerson *a,const PeoRadioPerson *b) {
     return a->stars!=b->stars || a->visible!=b->visible || a->crime!=b->crime ||
-           a->custody!=b->custody || a->in_vehicle!=b->in_vehicle ||
+           a->custody!=b->custody || a->killed!=b->killed || a->in_vehicle!=b->in_vehicle ||
            !!a->last_sight_ms!=!!b->last_sight_ms;
 }
 static int vr_case_change(const PeoRadioCase *a,const PeoRadioCase *b) {
@@ -46,7 +48,8 @@ static int vr_case_change(const PeoRadioCase *a,const PeoRadioCase *b) {
     for (unsigned i=0;i<5;++i) if (a->other_stars[i]!=b->other_stars[i]) return 1;
     for (unsigned i=0;i<a->other_count && i<2;++i) {
         const PeoRadioSummary *u=&a->other[i], *v=&b->other[i];
-        if (u->key!=v->key || u->active!=v->active || u->crime!=v->crime || u->held!=v->held) return 1;
+        if (u->key!=v->key || u->active!=v->active || u->crime!=v->crime ||
+            u->held!=v->held || u->killed!=v->killed) return 1;
     }
     return 0;
 }
@@ -62,14 +65,14 @@ static void vr_focus(const PeoRadioCase *c,uint32_t now) {
         roster.pages=pages;
         roster.rows=0;
         for (unsigned i=0,k=0;i<c->count && roster.rows<4;++i)
-            if (!c->people[i].custody && k++>=page*4) roster.index[roster.rows++]=i;
+            if (!vr_person_out(&c->people[i]) && k++>=page*4) roster.index[roster.rows++]=i;
         return;
     }
     if (!roster.settling || now-roster.settle_ms<800U) return;
     roster.settling=0;
     roster.rows=0;
     for (unsigned i=0;i<c->count && roster.rows<4;++i)
-        if (!c->people[i].custody) roster.index[roster.rows++]=i;
+        if (!vr_person_out(&c->people[i])) roster.index[roster.rows++]=i;
 }
 
 static void vr_roster(const PeoRadioCase *next,const PeoRadioCase *old,int reset,uint32_t now) {
@@ -79,7 +82,7 @@ static void vr_roster(const PeoRadioCase *next,const PeoRadioCase *old,int reset
     unsigned keep[4]={0},shown=0;
     roster.key=vr_key(next);
     roster.total=next->count;
-    roster.foot=roster.vehicles=roster.lost=roster.active=0;
+    roster.foot=roster.vehicles=roster.lost=roster.active=roster.held=roster.killed=0;
     peo_memset(roster.stars,0,sizeof(roster.stars));
     peo_memset(roster.team,0,sizeof(roster.team));
     int known=next->sides==2;
@@ -101,9 +104,16 @@ static void vr_roster(const PeoRadioCase *next,const PeoRadioCase *old,int reset
             RadioSide *a=&roster.team[0];
             if (a->id && id!=a->id) ++a;
             if (!id || id>PEO_GANG_FACTION_MAX || (a->id && a->id!=id)) known=0;
-            else { a->id=id; ++a->total; a->active+=!p->custody; }
+            else {
+                a->id=id;
+                ++a->total;
+                if (p->killed) ++a->killed;
+                else if (p->custody) ++a->held;
+                else ++a->active;
+            }
         }
-        if (p->custody) continue;
+        if (p->killed) { ++roster.killed; continue; }
+        if (p->custody) { ++roster.held; continue; }
         ++roster.active;
         if (p->stars && p->stars<=5) ++roster.stars[p->stars-1];
         if (!p->visible) ++roster.lost;
@@ -126,7 +136,7 @@ static void vr_roster(const PeoRadioCase *next,const PeoRadioCase *old,int reset
     } else {
         /* Only keep the previous four if they still cover everyone at large. */
         unsigned covered=0;
-        for (unsigned k=0;k<shown;++k) covered+=!next->people[keep[k]].custody;
+        for (unsigned k=0;k<shown;++k) covered+=!vr_person_out(&next->people[keep[k]]);
         if (was_large && !was_paging && shown && covered==roster.active) {
             for (unsigned k=0;k<shown;k++) roster.index[roster.rows++]=keep[k];
             roster.settling=0;

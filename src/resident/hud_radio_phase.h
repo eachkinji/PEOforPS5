@@ -37,6 +37,7 @@ static void vr_phase_label(float right,float cy,unsigned phase,int alpha) {
 
 static void vr_police_panel(uint32_t now,float x,float y,float w,float h,unsigned sight) {
     vr_surface(x,y,w,h);
-    if (vr_police_phase(sight)!=PEO_PHASE_INACTIVE)
-        vr_lights(card.role,now-card.started,x,y,w,h);
+    unsigned phase=vr_police_phase(sight);
+    if (phase!=PEO_PHASE_INACTIVE)
+        vr_lights(card.role,phase,now-card.started,x,y,w,h);
 }

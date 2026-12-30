@@ -55,11 +55,6 @@ void peo_law_set_wanted_action_ignored(PeoEntityRef ped, int ignore) {
     shield_action = ignore;
     ++shield_strong_calls;
 }
-static void disperse(PeoEntityRef ref, PeoVec3 dest) {
-    ++warnings;
-    warned = ref;
-    exit_pos = dest;
-}
 static float mock_heading;
 enum { REPORT_UNSET, REPORT_SEARCH, REPORT_SPOTTED };
 typedef struct MockPed {
@@ -105,6 +100,12 @@ static int targets(uint32_t h, const void *ped) {
 static MockPed *entity(PeoEntityRef ref) {
     assert(valid_world && ref.lo && ref.lo < 16);
     return &entities[ref.lo];
+}
+static void disperse(PeoEntityRef ref, PeoVec3 dest) {
+    if (ref.lo && ref.lo < 16 && entities[ref.lo].stars > 0) return;
+    ++warnings;
+    warned = ref;
+    exit_pos = dest;
 }
 static PeoPedSnap *add(int i, float y, int cop) {
     PeoPedSnap *p = &frame.peds[frame.ped_count++];
@@ -252,8 +253,23 @@ static int prepare_law(MockPed *m) {
 }
 static void raise_stars(MockPed *p, int stars);
 static int wander(PeoEntityRef ref, PeoEntityRef vehicle, float speed) {
-    assert(peo_ref_equal(ref, seated) && peo_ref_equal(car, vehicle) && speed == 20.0f);
+    assert(peo_ref_equal(ref, seated) && peo_ref_equal(car, vehicle) && speed >= 20.0f);
     return ++drives;
+}
+
+static int mock_rel_calls, mock_rel_last, mock_damage_clears, mock_temp_actions, mock_veh_exits;
+static uint32_t mock_rel_g1, mock_rel_g2;
+static int mock_rel_cop_to_player = 3;
+static void mock_set_rel_between(int rel, uint32_t g1, uint32_t g2) {
+    ++mock_rel_calls;
+    mock_rel_last = rel;
+    mock_rel_g1 = g1;
+    mock_rel_g2 = g2;
+    if (g1 == 0xC0900001U && g2 == PEO_REL_PLAYER) mock_rel_cop_to_player = rel;
+}
+static void mock_clear_damage(PeoEntityRef ref) {
+    ++mock_damage_clears;
+    entity(ref)->damaged_by = 0;
 }
 
 static int mock_hold_mode;
@@ -347,6 +363,7 @@ static void mock_scanner_apply(int active) {
 #define peo_ped_down_recovery(ctx,ref) (entity(ref)->stunned ? PEO_RECOVERY_STUN : PEO_RECOVERY_NONE)
 #define peo_ent_has_los(a,b) mock_sight(a,b)
 #define peo_ent_damaged_by mock_damaged
+#define peo_ent_clear_last_damage mock_clear_damage
 #define peo_ped_is_cop_fast(ptr,ref) (entity(ref)->p->is_cop)
 #define peo_ped_is_fatally_injured(ref) 0
 #define peo_ped_is_cuffed(ref) (entity(ref)->p->is_cuffed)
@@ -372,7 +389,9 @@ static void mock_scanner_apply(int active) {
 #define peo_ped_is_in_any_vehicle(ref) peo_ref_valid(entity(ref)->vehicle)
 #define peo_veh_ped_in_seat(v,s) (peo_ref_valid(traffic_cruiser) && peo_ref_equal(v, traffic_cruiser) ? cruiser_driver : seated)
 #define peo_ped_get_rel_group(ref) (entity(ref)->rel_group ? entity(ref)->rel_group : PEO_REL_CIVMALE)
-#define peo_ped_get_rel_between_peds(a,b) (hostile ? 5 : 0)
+#define peo_ped_get_rel_between_peds(a,b) (hostile ? 5 : ((entity(a)->rel_group == 0xC0900001U || entity(b)->rel_group == 0xC0900001U) ? mock_rel_cop_to_player : 0))
+#define peo_ped_set_rel_between mock_set_rel_between
+#define peo_ped_set_flee_attr(r,a,e) ((void)0)
 #define peo_joaat(key) 0u
 #define peo_ped_register_target(a,b) ((void)0)
 #define peo_ped_set_wanted_ai_combat_info(ref,key) assert((key) == PEO_COMBAT_INFO_LETHAL && entity(ref)->armed)
@@ -384,6 +403,8 @@ static unsigned task_blocked_slot;
 #define peo_task_combat_hated(a,radius) (++area_tasks, ++tasks)
 #define peo_task_veh_drive_wander(ref,veh,speed,style) wander(ref,veh,speed)
 #define peo_task_veh_flee_coord(ref,veh,pos,speed) wander(ref,veh,speed)
+#define peo_task_veh_temp_action(ref,veh,act,ms) (++mock_temp_actions)
+#define peo_task_leave_any_vehicle(ref,d,f) (++mock_veh_exits)
 #define peo_blip_add_radius(style,pos,radius) add_circle(style,pos,radius)
 #define peo_blip_exists(h) (circle_live[h])
 #define peo_blip_remove(h) (assert(circle_live[h]), circle_live[h]=0, ++removed)

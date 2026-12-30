@@ -210,6 +210,13 @@
 #define PS5_RVA_OPT_RAISE_THREAT    PS5_RVA_RAISE_THREAT_HOOK
 #define PS5_RVA_OPT_WITNESS_FEED    0x00000000U /* 【待补：WITNESS-FEED IsLocalPlayer 重定向】 */
 #define PS5_RVA_OPT_SCANNER_MODE    0x00000000U /* 【待补：2D 调度电台内部模式位】 */
+#define PS5_RVA_OPT_MUSIC_PREPARE   0x00000000U /* 【待补：AUDIO::PREPARE_MUSIC_EVENT】 */
+#define PS5_RVA_OPT_MUSIC_TRIGGER   0x00000000U /* 【待补：AUDIO::TRIGGER_MUSIC_EVENT】 */
+#define PS5_RVA_OPT_MUSIC_CANCEL    0x00000000U /* 【待补：AUDIO::CANCEL_MUSIC_EVENT】 */
+#define PS5_OPT_MUSIC_BANK_HASH     0x00000000U /* 【可选：已验证通缉音乐 SoundBank 哈希】 */
+#define PS5_OPT_MUSIC_CUE_LOW       0x00000000U /* 【可选：1-2星通缉音乐 Cue 哈希】 */
+#define PS5_OPT_MUSIC_CUE_HIGH      0x00000000U /* 【可选：3-5星/交火通缉音乐 Cue 哈希】 */
+#define PS5_OPT_MUSIC_CUE_SEARCH    0x00000000U /* 【可选：失视搜寻音乐 Cue 哈希】 */
 
 /* ==================== 已验证结构体字段偏移 ==================== */
 #define OFF_ENTITY_MODEL_INFO       0x0020U

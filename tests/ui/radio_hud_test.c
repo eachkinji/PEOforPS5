@@ -47,12 +47,15 @@ static void record_sprite(const HudAtlasSlot *page, float x, float y, float w, f
         assert(x-w/2>=32 && x+w/2<=532 && y-h/2>=140 && y+h/2<=948);
         ++left_count;
     } else {
-        assert(x-w/2>=1296 && x+w/2<=1888 && y-h/2>=203 && y+h/2<=780);
+        int veil=(r==0x3a && g==0x3e && b==0x48);
+        assert(x-w/2>=1296 && x+w/2<=(veil?1920:1888) && y-h/2>=203 && y+h/2<=780);
+        if (veil) assert(alpha<=80);
         ++right_count;
     }
 }
 
 #include "hud_radio.h"
+_Static_assert(VR_VEIL_TINT==0x3a3e48,"veil tint");
 
 
 static void check_budget(unsigned budget) {
@@ -175,7 +178,7 @@ int main(int argc,char **argv) {
     mod_hud_radio_update(&f);
     assert(radio_hud.count==1 && radio_hud.has_media && radio_ready(1));
     assert(radio_ready(501));
-    check_panel_corners(VR_MEDIA,4);
+    check_panel_corners(VR_MEDIA,0);
     check_panel_corners(0,0);
     check_budget(400);
     assert(left_count && right_count && !ext_count);

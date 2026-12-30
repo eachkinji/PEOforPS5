@@ -1482,7 +1482,9 @@ void peo_player_set_wanted(PeoEntityRef player_ref, int stars) {
 
 void peo_player_clear_wanted(PeoEntityRef player_ref) {
     if (!peo_ref_valid(player_ref)) return;
+    uint64_t a3[3] = { player_ref.lo, player_ref.hi, 1ULL };
     uint64_t args[2] = { player_ref.lo, player_ref.hi };
+    peo_nat_void(NAT_LAW__CLEAR_CRIME_RECORD_FOR_PED, a3, 3);
     peo_nat_void(NAT_PLAYER_CLEAR_PLAYER_WANTED_LEVEL, args, 2);
 }
 
@@ -2071,7 +2073,7 @@ static void task_run_to_point(PeoEntityRef ped, PeoVec3 dest) {
     /* 此任务的结构从 +0x20 开始按 4 字节紧排，+0x24 是超时，0 会直接拒绝任务。 */
     uint64_t args[12] = {
         ped.lo, ped.hi, peo_pack_xy(dest.x, dest.y), peo_pack_z(dest.z),
-        peo_f2u(2.5f) | (6500ULL << 32), 0, peo_f2u(1.0f)
+        peo_f2u(3.0f) | (10000ULL << 32), 0, peo_f2u(1.0f)
     };
     task_dispatch(ped, (PeoEntityRef){0}, __func__, NAT_TASK_TASK_GO_STRAIGHT_TO_COORD, args, 12, 0);
 }
@@ -2109,14 +2111,27 @@ void peo_task_veh_drive_wander(PeoEntityRef ped, PeoEntityRef veh, float speed, 
 }
 
 void peo_task_veh_flee_coord(PeoEntityRef ped, PeoEntityRef veh, PeoVec3 from_pos, float speed) {
-    /* TASK_VEHICLE_MISSION_COORS_TARGET(ped, veh, x, y, z, mission=8(Flee), speed, drivingStyle, radius, straightLineDist) */
+    /* TASK_VEHICLE_MISSION_COORS_TARGET(ped, veh, x, y, z, mission=8(Flee), speed, drivingStyle, radius, straightLineDist)
+     * 采用 0x00110214U（高速绕障/闯灯逃逸风格，已于帮派追车与随机警情实测验证）。 */
     uint64_t args[12] = {
         ped.lo, ped.hi, veh.lo, veh.hi,
         peo_pack_xy(from_pos.x, from_pos.y), peo_pack_z(from_pos.z),
-        8ULL, (uint64_t)peo_f2u(speed), 0x000C002CU,
-        (uint64_t)peo_f2u(20.0f), (uint64_t)peo_f2u(5.0f), 0
+        8ULL, (uint64_t)peo_f2u(speed), 0x00110214U,
+        (uint64_t)peo_f2u(15.0f), (uint64_t)peo_f2u(5.0f), 0
     };
-    task_dispatch(ped, veh, __func__, NAT_TASK_TASK_VEHICLE_MISSION_COORS_TARGET, args, 12, 0);
+    if (task_dispatch(ped, veh, __func__, NAT_TASK_TASK_VEHICLE_MISSION_COORS_TARGET, args, 12, 0)) {
+        peo_ped_set_driver_ability(ped, 1.0f);
+        peo_ped_set_driver_aggr(ped, 0.95f);
+    }
+}
+
+void peo_task_veh_temp_action(PeoEntityRef ped, PeoEntityRef veh, int action, int time_ms) {
+    if (!peo_ref_valid(ped) || !peo_ref_valid(veh) || time_ms <= 0) return;
+    uint64_t args[6] = {
+        ped.lo, ped.hi, veh.lo, veh.hi,
+        (uint64_t)(int64_t)action, (uint64_t)(int64_t)time_ms
+    };
+    task_dispatch(ped, veh, __func__, NAT_TASK_TASK_VEHICLE_TEMP_ACTION, args, 6, 0);
 }
 
 void peo_task_knocked_out_duration(PeoEntityRef ped, int ms) {
@@ -2423,6 +2438,29 @@ void peo_audio_sb_sound_cleanup(int32_t sound_id) {
     if (sound_id < 0) return;
     uint64_t args[1] = { (uint64_t)(uint32_t)sound_id };
     peo_nat_void(NAT_AUDIO__AUDIO_SOUNDBANK_SOUND_CLEANUP, args, 1);
+}
+
+int peo_audio_music_trigger(const char *event_name) {
+    if (!event_name || !*event_name) return 0;
+#if PS5_RVA_OPT_MUSIC_TRIGGER
+    uint64_t args[1] = { (uint64_t)(uintptr_t)event_name };
+#if PS5_RVA_OPT_MUSIC_PREPARE
+    peo_nat_bool(PS5_RVA_OPT_MUSIC_PREPARE, args, 1);
+#endif
+    return peo_nat_bool(PS5_RVA_OPT_MUSIC_TRIGGER, args, 1);
+#else
+    return 0;
+#endif
+}
+
+int peo_audio_music_cancel(const char *event_name) {
+    if (!event_name || !*event_name) return 0;
+#if PS5_RVA_OPT_MUSIC_CANCEL
+    uint64_t args[1] = { (uint64_t)(uintptr_t)event_name };
+    return peo_nat_bool(PS5_RVA_OPT_MUSIC_CANCEL, args, 1);
+#else
+    return 0;
+#endif
 }
 
 /* ==================== 游戏原版语音引擎封装 ==================== */
@@ -3325,7 +3363,11 @@ void peo_task_gang_flight(PeoEntityRef pilot, PeoEntityRef heli, PeoVec3 pos) {
 void peo_task_veh_chase(PeoEntityRef ped, PeoEntityRef target) {
     if (!peo_ref_valid(ped) || !peo_ref_valid(target)) return;
     uint64_t args[5] = { ped.lo, ped.hi, target.lo, target.hi, 0ULL };
-    task_dispatch(ped, target, __func__, NAT_TASK_TASK_VEHICLE_CHASE, args, 5, 0);
+    if (task_dispatch(ped, target, __func__, NAT_TASK_TASK_VEHICLE_CHASE, args, 5, 0)) {
+        peo_ped_set_driver_ability(ped, 1.0f);
+        peo_ped_set_driver_aggr(ped, 1.0f);
+        peo_ped_set_flee_attr(ped, 0x7FF, 0);
+    }
 }
 
 void peo_task_go_to_entity_aiming(PeoEntityRef ped, PeoEntityRef walk_ent, PeoEntityRef aim_ent,

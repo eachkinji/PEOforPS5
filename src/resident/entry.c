@@ -10,11 +10,13 @@
 #include "law_events.h"
 #include "mod_callvcpd.h"
 #include "mod_duty.h"
+#include "duty_music.h"
 #include "mod_police_ai.h"
 #include "mod_npc_crime.h"
 #include "mod_callouts.h"
 #include "mod_pursuit.h"
 #include "pursuit_intercept.h"
+#include "pursuit_roadblock.h"
 #include "mod_arrest.h"
 #include "mod_gang_hit.h"
 #include "mod_interact_call.h"
@@ -345,9 +347,11 @@ static void shutdown_all_modules(PeoControlPage *ctrl) {
         peo_law_release_player_shield(&g_frame);
         mod_interact_call_shutdown(&g_frame);
         release_phone_audio();
+        duty_music_shutdown();
         mod_hud_gfx_shutdown();
         mod_gang_hit_shutdown(&g_frame);
         mod_arrest_shutdown(&g_frame);
+        pursuit_roadblock_reset(&g_frame);
         pursuit_intercept_reset();
         mod_pursuit_shutdown(&g_frame);
         mod_npc_crime_shutdown(&g_frame);
@@ -355,6 +359,7 @@ static void shutdown_all_modules(PeoControlPage *ctrl) {
         mod_callvcpd_shutdown(&g_frame);
     } else {
         mod_phone_audio_invalidate();
+        duty_music_invalidate();
         mod_hud_gfx_invalidate();
     }
     ctrl->tel.resident_alive = 0;
@@ -438,11 +443,13 @@ void peo_on_script_tick(void) {
         peo_rand_seed(now_ms ^ (uint32_t)(ctrl->resident_base >> 12));
         mod_callvcpd_init();
         mod_duty_reset(NULL);
+        duty_music_init();
         mod_callouts_reset(NULL);
         mod_police_ai_init();
         mod_npc_crime_init();
         mod_pursuit_init();
         pursuit_intercept_reset();
+        pursuit_roadblock_init();
         mod_arrest_init();
         mod_gang_hit_init();
         mod_hud_gfx_init();
@@ -489,6 +496,7 @@ void peo_on_script_tick(void) {
         peo_radio_display(ctrl, g_frame.now_ms, 0);
         dp_reset();
         peo_law_release_player_shield(&g_frame);
+        duty_music_invalidate();
         if (peo_ref_valid(g_last_player)) g_world_lost = 1;
         mod_callouts_reset(&g_frame);
         mod_arrest_invalidate_snapshot();
@@ -516,10 +524,12 @@ void peo_on_script_tick(void) {
         mod_phone_ui_suspend();
         mod_interact_call_shutdown(&g_frame);
         release_phone_audio();
+        duty_music_invalidate();
         mod_hud_gfx_invalidate();
         mod_phone_audio_init();
         /* Shutdown cleared interaction state. A canceled handset CREATE may
          * still finish within its original window for this same player. */
+        pursuit_roadblock_reset(&g_frame);
         pursuit_intercept_reset();
         mod_pursuit_shutdown(&g_frame);
         mod_callouts_reset(&g_frame);
@@ -586,6 +596,9 @@ void peo_on_script_tick(void) {
     mod_pursuit_tick(&g_frame);
     ctrl->tel.script_stage = PEO_STAGE_INTERCEPT;
     pursuit_intercept_tick(&g_frame, &ctrl->cfg);
+    pursuit_roadblock_tick(&g_frame, &ctrl->cfg);
+    ctrl->tel.script_stage = PEO_STAGE_DUTY;
+    duty_music_tick(&g_frame, &ctrl->cfg);
     ctrl->tel.script_stage = PEO_STAGE_STATUS;
     startup_done(&g_frame, first);
 

@@ -229,6 +229,20 @@ void pursuit_intercept_reset(void) {}
 void pursuit_intercept_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
     assert(page.tel.script_stage == PEO_STAGE_INTERCEPT);
 }
+void pursuit_roadblock_init(void) {}
+void pursuit_roadblock_reset(const PeoFrameCtx *ctx) {}
+void pursuit_roadblock_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
+    assert(page.tel.script_stage == PEO_STAGE_INTERCEPT);
+}
+int pursuit_roadblock_active(void) { return 0; }
+void duty_music_init(void) {}
+void duty_music_invalidate(void) {}
+void duty_music_shutdown(void) {}
+void duty_music_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
+    assert(page.tel.script_stage == PEO_STAGE_DUTY);
+}
+uint8_t duty_music_state(void) { return 0; }
+uint8_t duty_music_stars(void) { return 0; }
 #define ZERO(fn) uint32_t fn(void) {return 0;}
 ZERO(mod_callvcpd_active_anchor_count)
 ZERO(mod_npc_crime_report_total)

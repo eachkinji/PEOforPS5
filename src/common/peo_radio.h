@@ -68,11 +68,11 @@ typedef struct PeoRadioIntel {
 /* Resident-only case view. No live positions or actor handles in the radio feed. */
 typedef struct PeoRadioPerson {
     uint32_t incident, slot, crime, reported_ms, last_sight_ms;
-    uint8_t stars, visible, custody, in_vehicle;
+    uint8_t stars, visible, custody, in_vehicle, killed;
 } PeoRadioPerson;
 enum { PEO_RADIO_PERSON_CAP = 160 };
 typedef struct PeoRadioSummary {
-    uint32_t key, crime, active, held;
+    uint32_t key, crime, active, held, killed;
 } PeoRadioSummary;
 typedef struct PeoRadioCase {
     uint32_t scene, count, groups;

@@ -273,7 +273,7 @@ void peo_nat_void(uint32_t rva, uint64_t *args, int32_t n) {
     if (rva == NAT_TASK_TASK_GO_STRAIGHT_TO_COORD) {
         check_actor(args, n, 12);
         assert(args[2] == peo_pack_xy(road.x, road.y) && args[3] == peo_pack_z(road.z));
-        assert((uint32_t)args[4] == peo_f2u(2.5f) && args[4] >> 32 == 6500U);
+        assert((uint32_t)args[4] == peo_f2u(3.0f) && args[4] >> 32 == 10000U);
         assert(!args[5] && args[6] == peo_f2u(1.f));
         for (int i = 7; i < n; ++i) assert(!args[i]);
         return;

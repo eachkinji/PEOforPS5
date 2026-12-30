@@ -8,6 +8,8 @@ static void check_radio_observers(void) {
     assert(!strcmp(vr_report_title(PEO_LOST,PEO_PHASE_REPORTED),"接到报案"));
     assert(!strcmp(card_person(&(PeoRadioPerson){0}),"未目视"));
     assert(!strcmp(card_person(&(PeoRadioPerson){.last_sight_ms=t}),"失去目视"));
+    assert(!strcmp(card_person(&(PeoRadioPerson){.killed=1}),"已击毙"));
+    assert(!strcmp(card_person(&(PeoRadioPerson){.custody=1,.killed=1}),"已击毙"));
     intel_report(&(PeoRadioIntel){.track=2,.role=7,.sight=PEO_SEEN,.unit="2-1"},t+100);
     intel_report(&(PeoRadioIntel){.track=3,.role=8,.sight=PEO_SEEN,.unit="Air 1"},t+200);
     intel_report(&(PeoRadioIntel){.track=4,.role=6,.phase=PEO_PHASE_REPORTED},t+300);

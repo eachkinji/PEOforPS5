@@ -1159,7 +1159,8 @@ static void signal_suspect(ArrestSession *s, const PeoFrameCtx *ctx, const PeoCo
 static void approach_suspect(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConfig *cfg, float d) {
     if (d > cfg->arrest_start_dist)
         peo_task_go_to_entity(s->cop_ref, s->suspect_ref, 4500,
-                              cfg->arrest_start_dist > 1.1f ? 1.05f : cfg->arrest_start_dist * .9f, 2.5f);
+                              cfg->arrest_start_dist > 1.1f ? 1.05f : cfg->arrest_start_dist * .9f,
+                              d > 2.5f ? 3.0f : 2.5f);
     s->last_cmd_ms = ctx->now_ms;
 }
 

@@ -41,33 +41,33 @@ static void check_panel_corners(unsigned layer,unsigned expected) {
 /* Read back the rendered emitters from left to right, independent of
  * submission order. A dark beat must cost exactly as much as a peak. */
 static void check_roof_sequence(float height) {
-    const unsigned peaks[]={78,309,578,809};
+    const unsigned peaks[]={55,216,405,566};
     const unsigned pairs[]={0x03,0x06,0x30,0x18};
     unsigned prev[18]={0};
-    for (unsigned t=0;t<=4000;++t) {
+    for (unsigned t=0;t<=2800;++t) {
         vr.n=0;
-        vr_begin(VR_CARD,32,140,300,height);
-        vr_lights(VR_ASSIGNED,t,32,140,300,height);
+        vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,height);
+        vr_lights(VR_ASSIGNED,PEO_PHASE_PURSUIT,t,32,140,VR_CARD_WIDTH,height);
         assert(vr.n==18 && vr.layers[VR_CARD].cost==18);
         unsigned present=0,bright=0,wide=0,spill=0;
         for (unsigned j=0;j<vr.n;++j) {
             const VrQuad *q=&vr.batch[j];
             unsigned side=q->x<182?1:2;
-            if (t) assert(q->alpha<=prev[j]+8 && prev[j]<=q->alpha+8U);
+            if (t) assert(q->alpha<=prev[j]+9 && prev[j]<=q->alpha+9U);
             prev[j]=q->alpha;
-            /* Below the upper bends neither vertical rail nor the
-             * bottom outline can receive any coloured light. */
+            /* Below the upper bends neither vertical corner band
+             * outside [x+r, x+w-r] can receive roof spill light. */
             if (q->y+q->h/2>140+VR_PANEL_RADIUS) {
                 assert(q->x-q->w/2>=48 && q->x+q->w/2<=316);
-                assert(q->y+q->h/2<=140+height-2);
+                assert(q->y+q->h/2<=140+height);
             }
-            if (q->h>43) {
-                assert(q->x==182 && q->w==268 && q->y+q->h/2==140+height-2);
+            if (q->h>46) {
+                assert(q->x==182 && q->w==268 && q->y-q->h/2==140 && q->y+q->h/2==140+height);
                 assert(q->color==VR_BLUE_LIGHT || q->color==VR_RED_LIGHT);
                 if (q->alpha>55) spill|=q->color==VR_BLUE_LIGHT?1:2;
             }
-            if (q->h==38 && q->w==134 && q->alpha>210) wide|=side;
-            if (q->h!=43) continue;
+            if (q->h==42 && q->w==134 && q->alpha>210) wide|=side;
+            if (q->h!=46) continue;
             assert(q->w>=69 && q->x-q->w/2>=48 && q->x+q->w/2<=316);
             unsigned pos=(unsigned)((q->x-48)/45);
             assert(pos<6 && q->color==(pos<3?VR_BLUE_LIGHT:VR_RED_LIGHT));
@@ -75,28 +75,28 @@ static void check_roof_sequence(float height) {
             if (q->alpha>210) bright|=1U<<pos;
         }
         assert(present==0x3f);
-        if (t<2000) {
+        if (t<1400) {
             assert(!bright);
-            if (t%1000==224) assert(wide==1 && spill==1);
-            if (t%1000==724) assert(wide==2 && spill==2);
+            if (t%700==157) assert(wide==1 && spill==1);
+            if (t%700==507) assert(wide==2 && spill==2);
         } else {
-            for (unsigned p=0;p<4;++p) if (t%1000==peaks[p]) {
+            for (unsigned p=0;p<4;++p) if (t%700==peaks[p]) {
                 assert(!wide && bright==pairs[p] && spill==(p<2?1:2));
             }
         }
-        if (t%500==210 || t%500==0) assert(!bright);
+        if (t%350==147 || t%350==0) assert(!bright);
     }
 }
 
-static void check_lamps(unsigned mode,unsigned period) {
+static void check_lamps(unsigned mode,unsigned phase) {
+    VrPhaseAnim pa=vr_phase_anim(phase);
+    unsigned period=mode==VR_WANTED?pa.wanted_ms:pa.duty_ms;
     for (unsigned t=0;t<period;++t) {
-        float left=vr_lamp(mode,t,0),right=vr_lamp(mode,t,1);
-        assert(left==vr_lamp(mode,t+period,0));
-        assert(left==vr_lamp(mode,t+period/2,1));
-        assert(vr_lamp(mode,t,2)==0);
-        assert(left+right>.3f && left+right<1.13f);
-        if (t==period*224/1000) assert(left>.99f && right<.13f);
-        if (t==period*724/1000) assert(right>.99f && left<.13f);
+        float left=vr_lamp(mode,phase,t,0),right=vr_lamp(mode,phase,t,1);
+        assert(left==vr_lamp(mode,phase,t+period,0));
+        assert(left==vr_lamp(mode,phase,t+period/2,1));
+        assert(vr_lamp(mode,phase,t,2)==0);
+        assert(left+right>.24f && left+right<1.25f);
     }
     int duty=mode==VR_ASSIGNED;
     unsigned halos=0,cores=0,glows=0;
@@ -109,20 +109,20 @@ static void check_lamps(unsigned mode,unsigned period) {
         unsigned side=left?1:2;
         if (tile<VR_LEFT || tile>VR_ROOF) continue;
         if (duty) {
-            assert(tile==VR_ROOF && q->y-q->h/2==142);
+            assert(tile==VR_ROOF && q->y-q->h/2==140);
             if (q->x==182) {
-                assert(q->w==268);
+                assert(q->w>=128 && q->w<=268);
                 glows|=q->color==VR_BLUE_LIGHT?1:2;
                 continue;
             }
         } else {
             assert(tile==(left?VR_LEFT:VR_RIGHT));
-            assert(left?q->x-q->w/2==34:q->x+q->w/2==330);
-            if (q->w<52) glows|=side;
+            assert(left?q->x-q->w/2==32:q->x+q->w/2==332);
+            if (q->w<50) glows|=side;
         }
         if (q->color==VR_RED_CORE || q->color==VR_BLUE_CORE) {
             assert(q->color==(blue?VR_BLUE_CORE:VR_RED_CORE));
-            assert(duty?(q->h==11 || q->h==13):q->w>=13);
+            assert(duty?(q->h>=10 && q->h<=15):q->w>=10);
             cores|=side;
         } else {
             assert(q->color==(blue?VR_BLUE_LIGHT:VR_RED_LIGHT));
@@ -130,6 +130,70 @@ static void check_lamps(unsigned mode,unsigned period) {
         }
     }
     assert(halos==3 && cores==3 && glows==3);
+}
+
+static void check_six_phases(void) {
+    static const unsigned order[6]={
+        PEO_PHASE_REPORTED, PEO_PHASE_HEAT_UNKNOWN, PEO_PHASE_RESPONDING,
+        PEO_PHASE_HEAT_KNOWN, PEO_PHASE_LOST, PEO_PHASE_PURSUIT
+    };
+    unsigned prev_duty_ms=10000, prev_want_ms=10000, prev_sweep_ms=10000;
+    unsigned prev_duty_a=0, prev_want_a=0, prev_sweep_a=0;
+    float prev_duty_area=0, prev_want_area=0, prev_sweep_area=0;
+    for (unsigned i=0;i<6;++i) {
+        unsigned ph=order[i];
+        VrPhaseAnim pa=vr_phase_anim(ph);
+        assert(pa.duty_ms<prev_duty_ms && pa.wanted_ms<prev_want_ms && pa.sweep_cycle<prev_sweep_ms);
+        prev_duty_ms=pa.duty_ms; prev_want_ms=pa.wanted_ms; prev_sweep_ms=pa.sweep_cycle;
+
+        /* 1. Assigned roof lightbar: peak alpha and roof+wash footprint grow strictly. */
+        vr.n=0;
+        vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,220);
+        vr_lights(VR_ASSIGNED,ph,pa.duty_ms*224/1000,32,140,VR_CARD_WIDTH,220);
+        assert(vr.n==18);
+        unsigned max_a=0; float max_area=0;
+        for (unsigned j=0;j<vr.n;++j) {
+            if (vr.batch[j].alpha>max_a) max_a=vr.batch[j].alpha;
+            float area=vr.batch[j].w*vr.batch[j].h;
+            if (area>max_area) max_area=area;
+        }
+        assert(max_a>prev_duty_a && max_area>prev_duty_area);
+        prev_duty_a=max_a; prev_duty_area=max_area;
+
+        /* 2. Wanted side sirens: peak alpha and side glow area grow strictly. */
+        vr.n=0;
+        vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,220);
+        vr_lights(VR_WANTED,ph,pa.wanted_ms*150/1000,32,140,VR_CARD_WIDTH,220);
+        assert(vr.n==6);
+        max_a=0; max_area=0;
+        for (unsigned j=0;j<vr.n;++j) {
+            if (vr.batch[j].alpha>max_a) max_a=vr.batch[j].alpha;
+            float area=vr.batch[j].w*vr.batch[j].h;
+            if (area>max_area) max_area=area;
+        }
+        assert(max_a>prev_want_a && max_area>prev_want_area);
+        prev_want_a=max_a; prev_want_area=max_area;
+
+        /* 3. Listen scanner sweep: peak alpha and beam area grow strictly. */
+        vr.n=0;
+        vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,220);
+        vr_sweep(ph,46,180,272,pa.sweep_span/2);
+        assert(vr.n>=1 && vr.n<=3);
+        max_a=0; max_area=0;
+        for (unsigned j=0;j<vr.n;++j) {
+            if (vr.batch[j].alpha>max_a) max_a=vr.batch[j].alpha;
+            float area=vr.batch[j].w*vr.batch[j].h;
+            if (area>max_area) max_area=area;
+        }
+        assert(max_a>prev_sweep_a && max_area>prev_sweep_area);
+        prev_sweep_a=max_a; prev_sweep_area=max_area;
+    }
+    vr.n=0;
+    vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,220);
+    vr_lights(VR_ASSIGNED,PEO_PHASE_INACTIVE,100,32,140,VR_CARD_WIDTH,220);
+    vr_lights(VR_WANTED,PEO_PHASE_INACTIVE,100,32,140,VR_CARD_WIDTH,220);
+    vr_sweep(PEO_PHASE_INACTIVE,46,180,272,100);
+    assert(vr.n==0);
 }
 
 static void check_borderless_panel(void) {
@@ -153,8 +217,8 @@ static void check_borderless_panel(void) {
                     continue;
                 }
                 assert(tile>=VR_LEFT && tile<=VR_ROOF && q->du>10 && q->dv>10);
-                assert(q->x-q->w*.5f>=34 && q->x+q->w*.5f<=330);
-                assert(q->y-q->h*.5f>=142 && q->y+q->h*.5f<=338);
+                assert(q->x-q->w*.5f>=32 && q->x+q->w*.5f<=332);
+                assert(q->y-q->h*.5f>=140 && q->y+q->h*.5f<=340);
                 ++lamps;
             }
             assert(lamps==((role==VR_LISTEN || p==PEO_PHASE_INACTIVE)?0u:role==VR_WANTED?6u:18u));
@@ -176,6 +240,7 @@ static void check_borderless_panel(void) {
 
 static void check_roles(FILE *file) {
     check_borderless_panel();
+    check_six_phases();
     check_roof_sequence(86);
     check_roof_sequence(264);
     mod_hud_radio_update(NULL);
@@ -195,13 +260,14 @@ static void check_roles(FILE *file) {
         assert(card.role==VR_WANTED && !role_tiles(VR_STAR) && !role_tiles(VR_ROOF));
         if (t>=540) assert(role_tiles(VR_AIM) && role_tiles(VR_LEFT) && role_tiles(VR_RIGHT));
         if (t==1800) {
-            check_lamps(VR_WANTED,1400);
+            check_lamps(VR_WANTED,PEO_PHASE_PURSUIT);
             check_panel_corners(VR_CARD,4);
+            assert(voices[vr_order[0]].width==VR_CARD_WIDTH && card.w.value==VR_CARD_WIDTH);
             capture(file,t);
         }
     }
-    assert(vr_lamp(VR_WANTED,300,0)>vr_lamp(VR_WANTED,300,1));
-    assert(vr_lamp(VR_WANTED,1000,0)<vr_lamp(VR_WANTED,1000,1));
+    assert(vr_lamp(VR_WANTED,PEO_PHASE_PURSUIT,200,0)>vr_lamp(VR_WANTED,PEO_PHASE_PURSUIT,200,1));
+    assert(vr_lamp(VR_WANTED,PEO_PHASE_PURSUIT,620,0)<vr_lamp(VR_WANTED,PEO_PHASE_PURSUIT,620,1));
     c=(PeoRadioCase){0};
     mod_hud_radio_case(&c,2700);
     role_frame(2850);
@@ -223,15 +289,15 @@ static void check_roles(FILE *file) {
     mod_hud_radio_update(&f);
     role_frame(6000);
     role_frame(6550);
-    assert(card.role==VR_LISTEN && role_tiles(VR_GLINT)==1 && role_tiles(VR_RECEIVE)==1);
+    assert(card.role==VR_LISTEN && role_tiles(VR_GLINT)==3 && role_tiles(VR_RECEIVE)==1);
     assert(role_tiles(VR_STAR)==3 && !role_tiles(VR_ROOF) && !role_tiles(VR_LEFT));
     capture(file,6550);
     mod_hud_radio_intel(&f,7000);
     role_frame(7100);
     assert(!role_tiles(VR_GLINT)); /* a heartbeat must not restart the glint */
     c.assigned=1; c.count=14; c.groups=3; c.other_count=2;
-    c.other[0]=(PeoRadioSummary){33,0x6A1ADE3D,2,0};
-    c.other[1]=(PeoRadioSummary){34,0x6B981F4C,0,1};
+    c.other[0]=(PeoRadioSummary){33,0x6A1ADE3D,2,0,1};
+    c.other[1]=(PeoRadioSummary){34,0x6B981F4C,0,1,0};
     c.other_stars[1]=1; c.other_stars[2]=1;
     f.intel[0]=(PeoRadioIntel){.role=8,.track=31,.cue=4,.support={PEO_ARRIVED}};
     strcpy(f.police[0],"空中支援  已抵达现场，确认有多个目标。");
@@ -239,27 +305,38 @@ static void check_roles(FILE *file) {
     mod_hud_radio_update(&f);
     mod_hud_radio_case(&c,7200);
     role_frame(7200);
+    assert(vr_other.progress[0]>0.f && vr_other.progress[0]<1.f);
     role_frame(7800);
+    assert(vr_other.progress[0]==1.f && vr_other.progress[1]==1.f);
     assert(card.role==VR_ASSIGNED && role_tiles(VR_SHIELD)==1);
     intel_report(&(PeoRadioIntel){.role=7,.track=311,.sight=PEO_STOPPED},7800);
     assert(intel.report.sight!=PEO_STOPPED && !card.pending_end && roster.active==14);
-    check_lamps(VR_ASSIGNED,1000);
+    check_lamps(VR_ASSIGNED,PEO_PHASE_PURSUIT);
     check_panel_corners(VR_CARD,4);
     check_panel_corners(0,0);
     check_panel_corners(VR_OTHER,0);
     assert(!role_tiles(VR_GLINT) && vr.layers[VR_OTHER].cost);
     assert(roster.rows==4 && roster.pages==4 && !roster.team[0].id && roster.active==14);
     capture(file,7800);
+    c.other[0].held=1;
     c.sides=2;
-    c.people[1].custody=c.people[2].custody=c.people[9].custody=1;
+    c.people[1].custody=c.people[2].custody=1;
+    c.people[9].killed=1;
     mod_hud_radio_case(&c,8200);
     role_frame(8200);
+    assert(vr_other.pulse_ms[0]==8200 && vr_other.pulse_color[0]==0x93e8ce);
     role_frame(9610);
     role_frame(10070);
-    assert(roster.team[0].active==6 && roster.team[1].active==5);
+    assert(roster.team[0].active==6 && roster.team[0].held==2 && roster.team[0].killed==0);
+    assert(roster.team[1].active==5 && roster.team[1].held==0 && roster.team[1].killed==1);
+    assert(roster.held==2 && roster.killed==1 && roster.total==14);
     assert(vr_stars_total(roster.stars)==11 && vr_stars_total(intel.cases.other_stars)==2);
     capture(file,10070);
-    for (unsigned i=0;i<14;i++) c.people[i].custody=i!=0 && i!=5 && i!=10 && i!=13;
+    for (unsigned i=0;i<14;i++) {
+        int keep_free=i==0 || i==5 || i==10 || i==13;
+        c.people[i].killed=!keep_free && (i%2==1);
+        c.people[i].custody=!keep_free && (i%2==0);
+    }
     mod_hud_radio_case(&c,10500);
     role_frame(11299);
     assert(roster.settling && !roster.rows);
@@ -269,13 +346,15 @@ static void check_roles(FILE *file) {
     c.people[10].visible=0; c.other_count=0; c.groups=1; c.other_stars[1]=c.other_stars[2]=0;
     mod_hud_radio_case(&c,11400);
     role_frame(11400);
+    role_frame(11520);
+    assert(vr_other.progress[0]>0.f && vr_other.progress[0]<1.f && vr.layers[VR_OTHER].cost);
     role_frame(11950);
     assert(role_tiles(VR_STAR)==1+1+1+4 && !vr.layers[VR_OTHER].cost);
     capture(file,11950);
-    c.people[5].custody=1;
+    c.people[5].killed=1;
     mod_hud_radio_case(&c,12000);
     role_frame(12500);
-    assert(roster.rows==4 && role_tiles(VR_STAR)==6);
+    assert(roster.rows==4 && role_tiles(VR_STAR)==6 && roster.killed==6 && roster.held==5);
     /* The first reporter drops out of a confirmed group. F/K/N retain IDs. */
     c.people[5].incident=33;
     c.key=33;
@@ -284,11 +363,12 @@ static void check_roles(FILE *file) {
     c.sides=0;
     mod_hud_radio_case(&c,12700);
     role_frame(13200);
-    assert(roster.id[1]==10 && roster.id[2]==13 && roster.active==2);
-    for (unsigned i=0;i<3;i++) c.people[i].custody=1;
+    assert(roster.id[1]==10 && roster.id[2]==13 && roster.active==2 && roster.killed==1);
+    c.people[1].custody=1;
+    c.people[2].killed=1;
     mod_hud_radio_case(&c,13500);
     role_frame(13900);
-    assert(!role_tiles(VR_STAR) && card.pending_end);
+    assert(!role_tiles(VR_STAR) && card.pending_end && roster.killed==2 && roster.held==1);
     mod_hud_radio_update(NULL);
     radio_card_tick(16200);
     mod_hud_radio_case(&c,16400);

@@ -5,7 +5,11 @@
 static const char *vr_report_title(unsigned sight,unsigned phase) {
     const PeoRadioIntel *v=&intel.report;
     if (v->phase==PEO_PHASE_INACTIVE) return intel_tr("警戒解除","All clear");
-    if (sight==PEO_STOPPED) return intel_tr("已控制","In custody");
+    if (sight==PEO_STOPPED) {
+        if (intel.has_case && !roster.active && roster.killed)
+            return roster.held?intel_tr("现场控制","Scene clear"):intel_tr("已击毙","Neutralized");
+        return intel_tr("已控制","In custody");
+    }
     if (v->search==PEO_SEARCH_STANDDOWN) return intel_tr("停止搜索","Search ended");
     if (phase==PEO_PHASE_HEAT_KNOWN) return intel_tr("区域警戒 · 特征已知","Alert / Description known");
     if (phase==PEO_PHASE_HEAT_UNKNOWN) return intel_tr("区域警戒 · 特征未知","Alert / No description");

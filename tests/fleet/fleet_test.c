@@ -20,7 +20,7 @@ static struct {
     int issue_failed, issue_deferred, issues;
     int station, probes, side_road, blocked, bad_z, stale_on_check, logs;
     char notice[128];
-    int backup_driver, suspect_in, emergency, routes, chases, siren, halts, arrivals, injured;
+    int backup_driver, suspect_in, emergency, routes, chases, foot_chases, siren, halts, arrivals, injured;
     PeoVec3 position, destination;
     uint32_t weapon;
     uint64_t model, officer;
@@ -198,6 +198,7 @@ void peo_task_enter_vehicle(PeoEntityRef r, PeoEntityRef v, int timeout, int sea
 }
 void peo_task_go_to_entity(PeoEntityRef r, PeoEntityRef target, int timeout, float dist, float speed) {
     if (target.lo == SUSPECT && t.injured == SUSPECT) { ++t.arrivals; return; }
+    if (target.lo == SUSPECT && !t.injured) { assert(r.lo == BUDDY && speed >= 3.f); ++t.foot_chases; return; }
     assert(r.lo == BUDDY && target.lo == PLAYER && timeout > 0);
     ++t.follows;
 }
@@ -653,6 +654,14 @@ static void backup_case_guard(void) {
     frame.peds[2].pos.x = 145.f;
     backup_ticks(1,target);
     assert(t.chases == 3 && t.routes == 1);
+    /* Suspect bails on foot nearby -> backup officer halts, exits cruiser and sprints after suspect. */
+    frame.peds[2].in_vehicle = t.suspect_in = 0;
+    t.position = (PeoVec3){135.f, frame.peds[2].pos.y, 0.f};
+    backup_ticks(2, target);
+    assert(t.exits == 1 && !t.siren && !t.released_peds);
+    t.backup_driver = t.buddy_in = 0;
+    backup_ticks(5, target);
+    assert(t.foot_chases >= 1 && !t.released_peds);
     ++frame.peds[2].incident_id;
     backup_ticks(2, target);
     assert(t.released_peds == 1 && t.released_cars == 1);

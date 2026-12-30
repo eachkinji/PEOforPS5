@@ -1458,8 +1458,17 @@ static void maintain_case(const PeoFrameCtx *ctx, const PeoPedSnap *p, LawCase *
 #define PLAYER_OFFENSE_CD_MS     12000U
 #define PLAYER_SHIELD_LINGER_MS  5000U
 #define PLAYER_SHIELD_REFRESH_MS 500U
+#define DUTY_REL_MAX             16
 
 enum PlayerShield { SHIELD_OFF, SHIELD_DUTY, SHIELD_CORDON };
+typedef struct DutyRelEntry {
+    uint32_t cop_group;
+    uint32_t player_group;
+    int      orig_cop_to_player;
+    int      orig_player_to_cop;
+    uint8_t  active;
+} DutyRelEntry;
+
 static enum PlayerShield g_shield_active;
 static uint32_t g_shield_apply_ms;
 static uint32_t g_shield_scene_ms;
@@ -1467,8 +1476,92 @@ static uint8_t  g_shield_scene_seen;
 static uint8_t  g_player_offense_seen;
 static uint32_t g_player_offense_ms;
 static PeoEntityRef g_shield_player;
+static DutyRelEntry g_duty_rels[DUTY_REL_MAX];
+static uint32_t g_duty_rel_player_group;
+
+static void duty_rel_restore(void) {
+    for (int i = 0; i < DUTY_REL_MAX; ++i) {
+        DutyRelEntry *e = &g_duty_rels[i];
+        if (!e->active) continue;
+        peo_ped_set_rel_between(e->orig_cop_to_player, e->cop_group, e->player_group);
+        peo_ped_set_rel_between(e->orig_player_to_cop, e->player_group, e->cop_group);
+        e->active = 0;
+    }
+    peo_memset(g_duty_rels, 0, sizeof(g_duty_rels));
+    g_duty_rel_player_group = 0;
+}
+
+static void duty_rel_bind_cop(PeoEntityRef player, uint32_t pg, const PeoPedSnap *cop, int refresh) {
+    if (!cop || !cop->is_cop || cop->is_dead || !peo_ref_valid(cop->ref) ||
+        peo_ref_equal(cop->ref, player) || !peo_ent_exists(cop->ref)) return;
+    uint32_t cg = peo_ped_get_rel_group(cop->ref);
+    if (!cg || cg == pg || cg == PEO_REL_CIVMALE || cg == PEO_REL_CIVFEMALE) return;
+    int empty = -1;
+    for (int i = 0; i < DUTY_REL_MAX; ++i) {
+        DutyRelEntry *e = &g_duty_rels[i];
+        if (e->active) {
+            if (e->cop_group == cg && e->player_group == pg) {
+                if (refresh) {
+                    peo_ped_set_rel_between(0, cg, pg);
+                    peo_ped_set_rel_between(0, pg, cg);
+                }
+                return;
+            }
+        } else if (empty < 0) empty = i;
+    }
+    if (empty < 0) return;
+    int c2p = peo_ped_get_rel_between_peds(cop->ref, player);
+    int p2c = peo_ped_get_rel_between_peds(player, cop->ref);
+    if (c2p < 0 || c2p > 5) c2p = 3;
+    if (p2c < 0 || p2c > 5) p2c = 3;
+    g_duty_rels[empty] = (DutyRelEntry){
+        .cop_group = cg, .player_group = pg,
+        .orig_cop_to_player = c2p, .orig_player_to_cop = p2c, .active = 1
+    };
+    peo_ped_set_rel_between(0, cg, pg);
+    peo_ped_set_rel_between(0, pg, cg);
+}
+
+/* 执勤期间将所有在场警员关系组与玩家绑定为 Companion(0)，并即时化解残留敌意或误伤，
+ * 避免玩家掏枪、开火或刮蹭警车时遭 NPC 警员反击；下班/切人/任务暂停时全部恢复。 */
+static void duty_protect_from_cops(const PeoFrameCtx *ctx, int refresh_rel) {
+    uint32_t pg = peo_ped_get_rel_group(ctx->player_ref);
+    if (!pg) pg = PEO_REL_PLAYER;
+    if (g_duty_rel_player_group && g_duty_rel_player_group != pg) duty_rel_restore();
+    g_duty_rel_player_group = pg;
+    if (ctx->witness_cops && ctx->witness_cop_count > 0) {
+        int wn = ctx->witness_cop_count;
+        if (wn > PEO_MAX_SCANNED_PEDS) wn = PEO_MAX_SCANNED_PEDS;
+        for (int i = 0; i < wn; ++i)
+            duty_rel_bind_cop(ctx->player_ref, pg, &ctx->witness_cops[i], refresh_rel);
+    }
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *p = &ctx->peds[i];
+        if (!p->is_cop || p->is_dead || p->is_player || p->is_partner ||
+            !peo_ref_valid(p->ref) || peo_ref_equal(p->ref, ctx->player_ref) ||
+            !peo_ent_exists(p->ref)) continue;
+        duty_rel_bind_cop(ctx->player_ref, pg, p, refresh_rel);
+        if (peo_ref_equal(p->ref, ctx->duty_buddy) || p->is_cuffed || p->is_being_arrested ||
+            peo_is_cop_in_arrest_session(p->slot)) continue;
+        int damaged = peo_ent_damaged_by(p->ref, ctx->player_ref);
+        if (damaged) peo_ent_clear_last_damage(p->ref);
+        int hostile = peo_ped_in_combat_with(p->ref, ctx->player_ref) ||
+                      (peo_ped_is_in_melee(p->ref) &&
+                       peo_ref_equal(peo_ped_get_melee_target(p->ref), ctx->player_ref));
+        if (hostile) {
+            if (!damaged) peo_ent_clear_last_damage(p->ref);
+            duty_rel_bind_cop(ctx->player_ref, pg, p, 1);
+            if (peo_task_can_issue(p->ref)) {
+                peo_task_clear(p->ref);
+                if (peo_ctrl()->cfg.debug_log)
+                    peo_logf("[Law] duty_deescalate cop=0x%X t=%u", p->slot, ctx->now_ms);
+            }
+        }
+    }
+}
 
 static void set_player_shield(enum PlayerShield next, uint32_t now) {
+    if (next != SHIELD_DUTY && g_duty_rel_player_group) duty_rel_restore();
     if (next == g_shield_active &&
         (!next || now - g_shield_apply_ms < PLAYER_SHIELD_REFRESH_MS)) return;
     PeoEntityRef owner = g_shield_player;
@@ -1542,7 +1635,9 @@ void peo_law_update_player_shield(const PeoFrameCtx *ctx) {
             peo_law_release_player_shield(ctx);
             return;
         }
+        int refresh = g_shield_active != SHIELD_DUTY || ctx->now_ms - g_shield_apply_ms >= PLAYER_SHIELD_REFRESH_MS;
         set_player_shield(SHIELD_DUTY, ctx->now_ms);
+        if (g_shield_active == SHIELD_DUTY) duty_protect_from_cops(ctx, refresh);
         return;
     }
 

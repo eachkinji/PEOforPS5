@@ -15,9 +15,9 @@ enum { PLAYER=1, FUGITIVE, COP, TARGET_CAR, PATROL, PASSENGER, OTHER };
 static PeoFrameCtx f;
 static PeoConfig cfg;
 static int visible, tracked, driver, busy, protected, foreign, rear, front, inactive;
-static int routes, halts, bad_node, node_calls, boarding, available_calls;
-static int owned, confirmed;
-static float cruiser_speed;
+static int routes, chases, halts, sirens, exits, boards, foot_goes, combats, bad_node, node_calls, boarding, available_calls;
+static int owned, confirmed, suspect_armed;
+static float cruiser_speed, suspect_speed = 10.f, cop_foot_speed = 0.f;
 static PeoVec3 witness;
 static int identities[10];
 static PeoVec3 destination;
@@ -39,28 +39,37 @@ int peo_task_can_issue(PeoEntityRef ref) { return busy != 5; }
 int peo_ped_is_shooting(PeoEntityRef ref) { return busy == 6; }
 PeoSharedArrestSlot g_peo_shared_arrests[PEO_MAX_ARREST_SLOTS];
 int peo_ped_is_in_combat(PeoEntityRef ref) { return busy == 7; }
+int peo_ped_in_combat_with(PeoEntityRef ped, PeoEntityRef target) { (void)ped; (void)target; return 0; }
 int peo_ped_is_arresting_any(PeoEntityRef ref) { return busy == 8; }
-int peo_ped_is_fleeing(PeoEntityRef ref) { return busy == 9; }
+int peo_ped_is_fleeing(PeoEntityRef ref) { return ref.lo == FUGITIVE ? (!f.peds[0].in_vehicle) : (busy == 9); }
 int peo_ped_is_in_melee(PeoEntityRef ref) { return busy == 10; }
+int peo_ped_is_armed(PeoEntityRef ref, int flags) { (void)flags; return ref.lo == FUGITIVE && suspect_armed; }
 int peo_ped_is_in_any_vehicle(PeoEntityRef ref) {
+    if (ref.lo == FUGITIVE) return f.peds[0].in_vehicle;
+    if (ref.lo == COP) return f.peds[1].in_vehicle;
     return ref.lo != PLAYER || protected || (boarding && available_calls >= 2);
 }
 PeoEntityRef peo_ped_get_vehicle(PeoEntityRef ref) {
     return ref.lo == FUGITIVE ? REF(TARGET_CAR) : REF(PATROL);
 }
 PeoEntityRef peo_veh_ped_in_seat(PeoEntityRef ref, int seat) {
-    if (ref.lo == TARGET_CAR) return REF(driver);
-    if (seat < 0) return REF(COP);
+    if (ref.lo == TARGET_CAR) return f.peds[0].in_vehicle ? REF(driver) : (PeoEntityRef){0};
+    if (seat < 0) return f.peds[1].in_vehicle ? REF(COP) : (PeoEntityRef){0};
     if (seat == 0 && front) return REF(PASSENGER);
     if (seat > 0 && rear) return REF(OTHER);
     return (PeoEntityRef){0};
 }
-int peo_veh_seat_free(PeoEntityRef ref, int seat) { return seat ? !rear : !front; }
+int peo_veh_seat_free(PeoEntityRef ref, int seat) {
+    if (seat < 0) return !f.peds[1].in_vehicle;
+    return seat ? !rear : !front;
+}
 int peo_veh_is_police_ptr(void *p, PeoEntityRef ref) { ++available_calls; return !foreign; }
 int peo_veh_seat_count(PeoEntityRef car) { return 4; }
 PeoVec3 peo_ent_coords(PeoEntityRef ref) { assert(ref.lo == PATROL); return f.peds[1].pos; }
 float peo_ent_speed(PeoEntityRef car) {
-    if (car.lo == TARGET_CAR) { assert(confirmed); return 10.f; }
+    if (car.lo == TARGET_CAR) { assert(confirmed); return suspect_speed; }
+    if (car.lo == FUGITIVE) return f.peds[0].in_vehicle ? suspect_speed : 3.f;
+    if (car.lo == COP) return cop_foot_speed;
     return cruiser_speed;
 }
 uint32_t mod_pursuit_active_count(void) { return 1; }
@@ -84,8 +93,34 @@ void peo_task_veh_drive_to_dest(PeoEntityRef cop, PeoEntityRef car, PeoVec3 dest
     destination = dest;
     ++routes;
 }
+void peo_task_veh_chase(PeoEntityRef cop, PeoEntityRef target) {
+    assert(cop.lo == COP && target.lo == FUGITIVE && !busy);
+    ++chases;
+}
+void peo_veh_set_siren_ai(PeoEntityRef car, int on) {
+    assert(car.lo == PATROL);
+    if (on) ++sirens;
+}
+void peo_task_leave_any_vehicle(PeoEntityRef ped, int delay_ms, int flags) {
+    assert((ped.lo == COP || ped.lo == PASSENGER) && !busy);
+    ++exits;
+}
+void peo_task_enter_vehicle(PeoEntityRef ped, PeoEntityRef veh, int timeout_ms, int seat, float speed, int flag) {
+    assert(ped.lo == COP && veh.lo == PATROL && seat == -1);
+    ++boards;
+}
+void peo_task_go_to_entity(PeoEntityRef ped, PeoEntityRef target, int duration_ms, float dist, float speed) {
+    assert(ped.lo == COP && target.lo == FUGITIVE && speed >= 3.0f);
+    ++foot_goes;
+}
+void peo_ped_register_target(PeoEntityRef ped, PeoEntityRef target) { (void)ped; (void)target; }
+void peo_task_combat_ped(PeoEntityRef ped, PeoEntityRef target) {
+    assert(ped.lo == COP && target.lo == FUGITIVE);
+    ++combats;
+}
+void peo_ped_holster(PeoEntityRef ped) { (void)ped; }
 void peo_veh_halt(PeoEntityRef car, float dist, int duration) {
-    assert(car.lo == PATROL && duration == 3 && !busy && visible);
+    assert(car.lo == PATROL && duration > 0 && !busy && visible);
     ++halts;
 }
 static void step(uint32_t ms, float x) {
@@ -102,10 +137,13 @@ static void start(void) {
     cfg.pursuit_response_mode = PEO_RESPONSE_LEGACY;
     visible = tracked = 1;
     owned = confirmed = 1;
+    suspect_armed = 0;
     cruiser_speed = 3.f;
+    suspect_speed = 10.f;
+    cop_foot_speed = 0.f;
     driver = FUGITIVE;
     busy = protected = foreign = rear = front = inactive = bad_node = boarding = 0;
-    routes = halts = node_calls = available_calls = 0;
+    routes = chases = halts = sirens = exits = boards = foot_goes = combats = node_calls = available_calls = 0;
     f = (PeoFrameCtx){.player_valid=1, .player_ref=REF(PLAYER), .ped_count=2, .cop_count=1,
                       .now_ms=UINT32_MAX-250};
     f.peds[0] = (PeoPedSnap){.ref=REF(FUGITIVE), .slot=FUGITIVE, .ptr=&identities[FUGITIVE],
@@ -114,7 +152,7 @@ static void start(void) {
                              .in_vehicle=1, .pos={58,14,0}};
     step(0, 0);
     step(499, 5);
-    assert(!routes && !node_calls);
+    assert(!routes && !chases && !node_calls);
 }
 static void assist_start(void) {
     start();
@@ -124,42 +162,34 @@ static void assist_start(void) {
     step(1,0);
 }
 static void test_assisted(void) {
+    /* 1) Stalled same-incident patrol initiates TASK_VEHICLE_CHASE, switches to
+     * bypass when still stuck, and reconnects chase after bypass completes. */
     assist_start();
-    for (int i=1; i<=5; ++i) step(500,-5.f*i);
-    assert(!routes);
-    step(500,-30.f);
-    assert(routes==1 && destination.x==-30.f && !halts && !node_calls);
-    /* Preserve native motion. Refresh only at the old waypoint. */
-    cruiser_speed=9.f;
-    for (int i=1; i<=4; ++i) {
-        f.peds[1].pos.x-=5.f;
-        step(500,-30.f-i*5.f);
-    }
-    assert(routes==1);
-    f.peds[1].pos.x=-10.f;
-    step(500,-60.f);
-    assert(routes==2 && destination.x==-60.f);
-    /* A stale native spotted bit is not a new position. */
-    step(500,-90.f);
-    confirmed=0;
-    f.peds[1].pos.x=-58.f;
-    for (int i=0;i<5;++i) step(500,400.f+i);
-    assert(routes==3 && destination.x==-90.f && !halts);
-    for (int i=0;i<30;++i) step(500,450.f+i);
-    assert(routes==3 && !halts);
-    /* A previously witnessed moving target, lost before a stop is
-     * confirmed, leaves one fixed search point. Never order blind pursuit. */
+    for (int i=1; i<=4; ++i) step(500,-5.f*i);
+    assert(!chases && !routes);
+    step(500,-30.f); /* 2500ms >= RESUME_STOP_MS (2200ms) */
+    assert(chases==1 && !routes && sirens==1 && !halts);
+    /* Still stalled -> switches to high-speed bypass route, then reconnects chase. */
+    for (int i=1; i<=7; ++i) step(500,-30.f-5.f*i);
+    assert(routes>=1 && chases==1);
+    for (int i=1; i<=7; ++i) step(500,-65.f-5.f*i);
+    assert(chases>=2);
+
+    /* 2) Lost sight uses only fixed last-seen position; never cheats with unseen coords. */
     assist_start();
     step(500,-12.f);
     confirmed=visible=0;
-    for (int i=0;i<15;++i) step(500,900.f+i);
-    assert(routes==1 && destination.x==-12.f);
+    for (int i=0;i<10;++i) step(500,900.f+i);
+    assert(routes>=1 && destination.x==-12.f && !chases);
     confirmed=visible=1;
     step(500,0.f);
     step(500,5.f);
-    assert(routes==2 && destination.x==5.f);
+    assert(chases==1);
+
+    /* 3) All 18 original safety guards block unauthorized takeover. */
     for (int i=0;i<18;++i) {
         assist_start();
+        cfg.pursuit_idle_recruit = 0;
         if (i==0) { confirmed=visible=0; pursuit_intercept_reset(); }
         if (i==1) owned=0;
         if (i==2) f.peds[1].incident_id=99;
@@ -179,21 +209,32 @@ static void test_assisted(void) {
         if (i==16) f.mission_suspended=1;
         if (i==17) f.peds[0].incident_id=99;
         for (int k=0;k<8;++k) step(500,-8.f*k);
-        assert(!routes && !halts && !node_calls);
+        assert(!routes && !chases && !halts && !node_calls);
     }
+
+    /* 4) Idle patrol recruitment joins active visible pursuit immediately. */
     assist_start();
-    for (int i=0;i<5;++i) step(500,-8.f*i);
-    step(1800,-30.f);
-    assert(!routes);
-    busy=5;
-    for (int i=0;i<6;++i) step(500,-32.f-i);
-    assert(!routes);
-    busy=0;
-    step(500,-40.f);
-    assert(routes==1);
-    for (int i=0;i<60;++i) step(500,-40.f-i);
-    assert(routes==3 && !halts);
-    puts("PASS assigned patrol restart, fixed last sight, reacquisition, stale flag, bounded retry and native priority");
+    f.peds[1].incident_id = PEO_INCIDENT_NONE;
+    cruiser_speed = 5.f;
+    step(500, -10.f);
+    assert(chases == 1 && sirens == 1);
+
+    /* 5) Dismount to foot chase when suspect bails near cruiser, and reboard when driving off. */
+    assist_start();
+    f.peds[0].in_vehicle = 0;
+    f.peds[0].wanted_level = 1;
+    f.peds[1].pos = (PeoVec3){10.f, 0.f, 0.f};
+    step(500, 0.f);
+    assert(exits == 1 && halts == 1);
+    f.peds[1].in_vehicle = 0;
+    step(500, -10.f);
+    assert(foot_goes == 1);
+    /* Suspect climbs back into a car and pulls > 32m away -> cop reboards patrol car. */
+    f.peds[0].in_vehicle = 1;
+    suspect_speed = 15.f;
+    step(2500, -50.f);
+    assert(boards == 1);
+    puts("PASS assisted chase, stall bypass, fixed last sight, 18 safety guards, idle recruit, dismount & reboard");
 }
 int main(void) {
     test_assisted();

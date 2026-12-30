@@ -30,6 +30,7 @@ RES_SRCS := \
     src/resident/engine_patches.c \
     src/resident/mod_callvcpd.c \
     src/resident/mod_duty.c \
+    src/resident/duty_music.c \
     src/resident/duty_uniform.c \
     src/resident/duty_look.c \
     src/resident/duty_dispatch.c \
@@ -44,6 +45,7 @@ RES_SRCS := \
     src/resident/crime_traffic.c \
     src/resident/mod_pursuit.c \
     src/resident/pursuit_intercept.c \
+    src/resident/pursuit_roadblock.c \
     src/resident/mod_arrest.c \
     src/resident/mod_gang_hit.c \
     src/resident/mod_hud_gfx.c \

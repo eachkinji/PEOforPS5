@@ -4,7 +4,7 @@
 #include "peo_hud_assets.h"
 #include "hud_radio_font.h"
 
-enum { RADIO_CELLS = RADIO_GRID*RADIO_GRID, RADIO_ROW = 64, RADIO_WIDTH = 592 };
+enum { RADIO_CELLS = RADIO_GRID*RADIO_GRID, RADIO_ROW = 64, RADIO_WIDTH = 376 };
 _Static_assert(DUTY_SHEETS + RADIO_SHEETS <= 32, "Caption page mask");
 _Static_assert(RADIO_SHEETS == PEO_ASSET_COUNT-PEO_ASSET_RADIO, "Caption pages");
 static HudAtlasSlot radio_sheets[RADIO_SHEETS];
@@ -80,11 +80,20 @@ static const char *radio_skip(const char *s) {
     return s;
 }
 
+static int radio_closing_punct(const char *s) {
+    unsigned c=(uint8_t)s[0];
+    if (c=='.' || c==',' || c=='!' || c=='?' || c==';' || c==':' || c==')' || c==']') return 1;
+    if (c==0xe3 && (uint8_t)s[1]==0x80 && ((uint8_t)s[2]==0x81 || (uint8_t)s[2]==0x82)) return 1;
+    if (c==0xef && (uint8_t)s[1]==0xbc && ((uint8_t)s[2]==0x8c || (uint8_t)s[2]==0x81 ||
+        (uint8_t)s[2]==0x9f || (uint8_t)s[2]==0x9b || (uint8_t)s[2]==0x9a || (uint8_t)s[2]==0x89)) return 1;
+    return 0;
+}
+
 /* Width is measured in sixteenths of an em. Prefer whole Latin words and
  * retain explicit line breaks for bilingual captions. */
 static const char *radio_fit(RadioRow *row, const char *s, unsigned size, unsigned pixels, int last, unsigned *pages) {
     unsigned width=0, break_at=0, max=pixels*16U/size;
-    const char *word = NULL;
+    const char *word=NULL, *prev_cjk=NULL;
     s=radio_skip(s);
     while (*s && *s!='\n' && *s!='\r') {
         const char *next=s;
@@ -96,8 +105,13 @@ static const char *radio_fit(RadioRow *row, const char *s, unsigned size, unsign
         } else if (glyph > 94) word=NULL;
         if (row->len==RADIO_ROW || width+step>max) {
             if (word && !last) { s=word; row->len=break_at; }
+            else if (!last && prev_cjk && row->len>1 && radio_closing_punct(s)) {
+                s=prev_cjk;
+                width-=radio_advance(row->cell[--row->len]);
+            }
             break;
         }
+        if (glyph > 94) prev_cjk=s;
         row->cell[row->len++]=(uint16_t)glyph;
         width+=step;
         s=next;
@@ -117,14 +131,18 @@ static const char *radio_fit(RadioRow *row, const char *s, unsigned size, unsign
     return s;
 }
 
+static unsigned radio_title_px(unsigned sz) { return sz==19?15:sz==27?20:17; }
+static unsigned radio_body_px(unsigned sz)  { return sz==19?17:sz==27?23:20; }
+static unsigned radio_sub_px(unsigned sz)   { return sz==19?14:sz==27?18:16; }
+
 static const char *radio_row(RadioRow *row, const char *s, unsigned size, int last) {
-    return radio_fit(row,s,size,RADIO_WIDTH-48,last,&radio_hud.pages);
+    return radio_fit(row,s,size,RADIO_WIDTH,last,&radio_hud.pages);
 }
 
-static void radio_caption(RadioCaption *c, const char *s) {
+static void radio_caption(RadioCaption *c, const char *s, unsigned px) {
     for (unsigned i=0; i<2 && *s; ++i) {
         RadioRow *r=&c->line[c->count];
-        s=radio_row(r, s, radio_hud.size, i==1);
+        s=radio_row(r, s, px, i==1);
         if (r->sprites) { ++c->count; c->cost+=r->sprites; }
     }
 }
@@ -132,18 +150,46 @@ static void radio_caption(RadioCaption *c, const char *s) {
 #include "hud_radio_style.h"
 #include "hud_radio_voices.h"
 
-static void vr_caption_row(const RadioRow *r,float x,float y,unsigned px,unsigned c) {
+static float vr_row_width(const RadioRow *r,float px) {
+    unsigned advance=0;
+    for (unsigned j=0;j<r->len;++j) advance+=radio_advance(r->cell[j]);
+    return advance*px/16.f;
+}
+static void vr_caption_row_a(const RadioRow *r,float x,float y,unsigned px,unsigned c,int a) {
     for (unsigned i=0;i<r->len;i++) {
         unsigned g=r->cell[i];
         float dx=radio_advance(g)*px/16.f;
-        vr_glyph(g,x+.5f*dx,y,px,c,255);
+        vr_glyph(g,x+.5f*dx,y,px,c,a);
         x+=dx;
     }
 }
-/* Soft backing for overlay text, without a second draw per glyph. */
-static void vr_media_back(float x,float y,float w,float h) {
-    for (unsigned i=0;i<4;++i)
-        vr_rect(x+i*2,y+i*2,w-i*4,h-i*4,0x141418,32);
+static inline void vr_caption_row(const RadioRow *r,float x,float y,unsigned px,unsigned c) {
+    vr_caption_row_a(r,x,y,px,c,255);
+}
+/* Symmetric 4-edge feathered grey-translucent mist for centered bands. */
+static void vr_media_back_a(float x,float y,float w,float h,float op) {
+    int a=(int)(60.f*op);
+    if (w<=0 || h<=0 || a<=0) return;
+    float cx=x+w*.5f,hw=w*.5f+24.f;
+    vr_symbol(VR_RIGHT,cx-hw,y,hw,h,VR_VEIL_TINT,a);
+    vr_symbol(VR_LEFT,cx,y,hw,h,VR_VEIL_TINT,a);
+}
+
+typedef struct {
+    RadioRow title;
+    RadioCaption media[2];
+    char band[2][320];
+    unsigned pages, channel, size, lang, position, candidate;
+    unsigned live, shown, init;
+    uint32_t sig, title_sig, enter_ms, cue_ms, last_ms;
+    float opacity;
+} VrMediaAnim;
+static VrMediaAnim vr_media_anim;
+
+static uint32_t vr_str_hash(const char *s) {
+    uint32_t h=2166136261U;
+    while (s && *s) { h^=(uint8_t)*s++; h*=16777619U; }
+    return h;
 }
 
 #include "hud_radio_music.h"
@@ -159,7 +205,12 @@ static unsigned vr_planned;
 void mod_hud_radio_update(const PeoRadioFrame *frame) {
     peo_memset(&radio_hud,0,sizeof(radio_hud));
     vr_music_update(frame);
-    if (!frame) { vr_clear_voices(); peo_memset(vr_admit,0,sizeof(vr_admit)); return; }
+    if (!frame) {
+        vr_clear_voices();
+        peo_memset(&vr_media_anim,0,sizeof(vr_media_anim));
+        peo_memset(vr_admit,0,sizeof(vr_admit));
+        return;
+    }
     radio_hud.size = frame->size==0 ? 19 : frame->size==2 ? 27 : 23;
     radio_hud.channel = frame->media_channel;
     int example = frame->preview && !frame->police_count && !frame->song.active &&
@@ -172,16 +223,56 @@ void mod_hud_radio_update(const PeoRadioFrame *frame) {
     if (frame->radio_position && frame->media_channel!=2) {
         vr_program_update(frame,title,main,second);
     } else if (!duplicate) {
-        radio_caption(&radio_hud.media[0],main);
-        radio_caption(&radio_hud.media[1],second);
+        radio_caption(&radio_hud.media[0],main,radio_body_px(radio_hud.size));
+        radio_caption(&radio_hud.media[1],second,radio_sub_px(radio_hud.size));
         unsigned body = radio_hud.media[0].cost+radio_hud.media[1].cost;
         if (!*title && body) title=frame->media_channel==2 ? "MUSIC" : "RADIO";
-        radio_row(&radio_hud.title, title, radio_hud.size, 1);
+        radio_fit(&radio_hud.title, title, radio_title_px(radio_hud.size), RADIO_WIDTH-24, 1, &radio_hud.pages);
         radio_hud.has_media=radio_hud.title.sprites || body;
     }
-    if (frame->song.active) radio_hud.pages|=1U;
-    radio_hud.media_pages=radio_hud.pages;
     radio_hud.lang=frame->language;
+    if (radio_hud.has_media) {
+        uint32_t tsig=vr_str_hash(title);
+        uint32_t csig=vr_str_hash(main)^(vr_str_hash(second)*16777619U)^
+                      (radio_hud.position<<29)^(radio_hud.size<<24)^(radio_hud.lang<<20);
+        if (!vr_media_anim.shown || radio_hud.position!=vr_media_anim.position) {
+            vr_media_anim.init=0;
+            if (!vr_media_anim.shown) vr_media_anim.opacity=0.f;
+        } else if (!vr_media_anim.live || tsig!=vr_media_anim.title_sig) {
+            vr_media_anim.init=0;
+        } else if (csig!=vr_media_anim.sig) {
+            vr_media_anim.init=2;
+        }
+        vr_media_anim.sig=csig;
+        vr_media_anim.title_sig=tsig;
+        vr_media_anim.pages=radio_hud.pages|1U;
+        vr_media_anim.channel=radio_hud.channel;
+        vr_media_anim.size=radio_hud.size;
+        vr_media_anim.lang=radio_hud.lang;
+        vr_media_anim.position=radio_hud.position;
+        vr_media_anim.candidate=radio_hud.candidate;
+        if (radio_hud.position) {
+            for (unsigned k=0;k<2;++k)
+                for (unsigned i=0;i<sizeof(radio_hud.band[k]);++i)
+                    vr_media_anim.band[k][i]=radio_hud.band[k][i];
+        } else {
+            vr_media_anim.title=radio_hud.title;
+            vr_media_anim.media[0]=radio_hud.media[0];
+            vr_media_anim.media[1]=radio_hud.media[1];
+        }
+        vr_media_anim.live=vr_media_anim.shown=1;
+    } else {
+        vr_media_anim.live=0;
+        if (vr_media_anim.shown && frame->song.active &&
+            ((vr_media_anim.position==PEO_SHOW_TOP && frame->music_position==PEO_MUSIC_TOP) ||
+             (vr_media_anim.position==PEO_SHOW_BOTTOM && frame->music_position==PEO_MUSIC_BOTTOM))) {
+            vr_media_anim.shown=0;
+            vr_media_anim.opacity=0.f;
+        }
+    }
+    if (vr_media_anim.shown) radio_hud.pages|=vr_media_anim.pages;
+    if (vr_music.shown) radio_hud.pages|=1U;
+    radio_hud.media_pages=radio_hud.pages;
     vr_update_voices(frame,example);
 }
 
@@ -189,19 +280,78 @@ static unsigned card_pages;
 #include "hud_radio_card.h"
 
 static void vr_media(void) {
-    if (!radio_hud.has_media) return;
-    if (radio_hud.position) { vr_program_band(); return; }
-    const RadioCaption *m=radio_hud.media;
-    unsigned rows=!!radio_hud.title.sprites+m[0].count+m[1].count;
-    float pitch=radio_hud.size+6.f,x=1920-32-RADIO_WIDTH,y=203,h=26+rows*pitch;
-    unsigned ink=radio_hud.channel==2 ? DP_MINT:DP_SKY;
-    vr_begin(VR_MEDIA,x,y,RADIO_WIDTH,h);
-    vr_media_panel(x,y,RADIO_WIDTH,h);
-    vr_rect(x,y+VR_PANEL_RADIUS,4,h-2*VR_PANEL_RADIUS,ink,255);
-    y+=13+pitch*.5f;
-    if (radio_hud.title.sprites) { vr_caption_row(&radio_hud.title,x+24,y,radio_hud.size,ink); y+=pitch; }
-    for (unsigned k=0;k<2;++k) for (unsigned j=0;j<m[k].count;++j) {
-        vr_caption_row(&m[k].line[j],x+24,y,radio_hud.size,k?DP_MIST:DP_SNOW); y+=pitch;
+    if (!vr_media_anim.shown) return;
+    if (!vr_media_anim.init) {
+        vr_media_anim.enter_ms=vr_media_anim.cue_ms=vr_media_anim.last_ms=vr.now;
+        if (vr_media_anim.opacity<.28f) vr_media_anim.opacity=.28f;
+        vr_media_anim.init=1;
+    } else if (vr_media_anim.init==2) {
+        vr_media_anim.cue_ms=vr.now;
+        vr_media_anim.init=1;
+    }
+    uint32_t dt=vr.now-vr_media_anim.last_ms;
+    if (dt>0x7fffffffU) dt=0;
+    vr_media_anim.last_ms=vr.now;
+    vr_media_anim.opacity=vr_sat(vr_media_anim.opacity+(vr_media_anim.live?dt/240.f:-(float)dt/220.f));
+    if (!vr_media_anim.live && vr_media_anim.opacity<=0.f) {
+        vr_media_anim.shown=0;
+        vr_media_anim.pages=0;
+        return;
+    }
+    float op=vr_media_anim.opacity;
+    float enter_t=vr_media_anim.live?vr_out((vr.now-vr_media_anim.enter_ms)/260.f):op;
+    float cue_t=vr_media_anim.live?vr_out((vr.now-vr_media_anim.cue_ms)/200.f):1.f;
+    if (vr_media_anim.position) { vr_program_band(op,cue_t); return; }
+
+    const RadioCaption *m=vr_media_anim.media;
+    unsigned sz=vr_media_anim.size;
+    unsigned tpx=radio_title_px(sz),bpx=radio_body_px(sz),spx=radio_sub_px(sz);
+    unsigned has_title=vr_media_anim.title.sprites!=0,has_body=(m[0].count+m[1].count)!=0;
+    float right=1888.f,y0=203.f,max_w=136.f;
+    float tw=has_title?vr_row_width(&vr_media_anim.title,(float)tpx):0.f;
+    if (has_title && tw+21.f>max_w) max_w=tw+21.f;
+    for (unsigned k=0;k<2;++k) {
+        unsigned px=k?spx:bpx;
+        for (unsigned j=0;j<m[k].count;++j) {
+            float rw=vr_row_width(&m[k].line[j],(float)px);
+            if (rw>max_w) max_w=rw;
+        }
+    }
+    float h=28.f+(has_title?tpx+(has_body?15.f:0.f):0.f)+m[0].count*(bpx+5.f)+m[1].count*(spx+4.f);
+    float veil_w=vr_min(456.f,max_w+96.f);
+    vr_begin(VR_MEDIA,1920.f-veil_w,y0,veil_w,h);
+    vr_veil_edge(1,y0,h,veil_w,(int)(64.f*op));
+    vr.r=right;
+    float head_dx=10.f*(1.f-enter_t);
+    float line_dx=head_dx+7.f*(1.f-cue_t);
+    float line_op=op*(.36f+.64f*cue_t);
+    float wave=vr_pulse((float)((vr.now-vr_media_anim.enter_ms)%1500U),0.f,1500.f);
+    float y=y0+14.f;
+    if (has_title) {
+        float tx=right-tw+head_dx;
+        int ia=(int)(op*(138.f+96.f*wave)),ta=(int)(224.f*op);
+        if (ia<1 && op>0.f) ia=1;
+        if (ta<1 && op>0.f) ta=1;
+        vr_symbol(VR_RECEIVE,tx-20.f,y+(tpx-13.f)*.5f,13.f,13.f,0xc4c4c8,ia);
+        vr_caption_row_a(&vr_media_anim.title,tx,y+tpx*.5f,tpx,0xe5e5e5,ta);
+        y+=tpx;
+        if (has_body) {
+            float dw=96.f*(.35f+.65f*enter_t);
+            vr_rect(right-dw,y+6.f,dw,1.f,VR_MAIN,(int)(46.f*op));
+            y+=15.f;
+        }
+    }
+    for (unsigned k=0;k<2;++k) {
+        unsigned px=k?spx:bpx;
+        float step=px+(k?4.f:5.f);
+        unsigned ink=k?0xd4d6dc:0xfafafa;
+        int alpha=(int)((k?196.f:244.f)*line_op);
+        if (alpha<1 && line_op>0.f) alpha=1;
+        for (unsigned j=0;j<m[k].count;++j) {
+            float rw=vr_row_width(&m[k].line[j],(float)px);
+            vr_caption_row_a(&m[k].line[j],right-rw+line_dx,y+px*.5f,px,ink,alpha);
+            y+=step;
+        }
     }
 }
 
@@ -226,6 +376,8 @@ static int radio_ready(uint32_t now) {
     vr_other_cases(bottom);
     vr_media();
     vr_music_draw();
+    radio_hud.media_pages=(vr_media_anim.shown?vr_media_anim.pages:0)|(vr_music.shown?1U:0);
+    radio_hud.pages=radio_hud.media_pages|(vr_slots?1U:0);
     unsigned pages=vr.pages|radio_hud.media_pages|card_pages;
     for (unsigned i=1;i<DUTY_SHEETS-1;++i)
         if (pages & (1U<<i)) dispatch_ready(1U<<i,now);

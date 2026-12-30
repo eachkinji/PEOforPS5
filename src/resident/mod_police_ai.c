@@ -1117,7 +1117,8 @@ static int route_response(const PeoFrameCtx *ctx, const PeoConfig *cfg, int cops
     *last = *out;
     if (approach) {
         peo_ped_holster(cop->ref);
-        peo_task_go_to_entity(cop->ref, p->ref, POLICE_APPROACH_MS, cfg->arrest_start_dist, 2.f);
+        float spd = (peo_ped_is_fleeing(p->ref) || peo_ent_speed(p->ref) > 1.2f) ? 3.0f : 2.5f;
+        peo_task_go_to_entity(cop->ref, p->ref, POLICE_APPROACH_MS, cfg->arrest_start_dist, spd);
     } else {
         peo_task_respond_to(cop->ref, call.pos);
     }
@@ -1356,6 +1357,72 @@ static void schedule_cops(const PeoFrameCtx *ctx, const PeoConfig *cfg, int cops
     if (!g_ai_native) schedule_responses(ctx, cfg, cops, limit - count);
 }
 
+/* 辅助模式下为正在徒步逃跑的可见通缉犯持续保持附近步警追捕，避免跑两步停下。
+ * 仅作用于明确在逃的徒步嫌犯，不打扰静止待捕或已有拘捕会话的目标。 */
+static void assist_foot_pursuit(const PeoFrameCtx *ctx, const PeoConfig *cfg, int cops) {
+    if (cfg->pursuit_response_mode != PEO_RESPONSE_ASSISTED ||
+        !cfg->pursuit_stale_reassign || ctx->player_wanted_level || !cops) return;
+    police_assignment_begin(ctx);
+    uint32_t now = ctx->now_ms;
+    uint32_t reissue = cfg->ai_reissue_ms < 2500U ? 2500U : cfg->ai_reissue_ms;
+    float flee_min = cfg->pursuit_flee_speed_min > 0.25f ? cfg->pursuit_flee_speed_min : 1.5f;
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *p = &ctx->peds[i];
+        PeoLawResponse call;
+        if (!p->wanted_level || p->in_vehicle || protected_actor(ctx, p) ||
+            !peo_law_has_incident(p->incident_id) || !peo_law_eligible(p) ||
+            !peo_law_case_owned(p->ref, p->incident_id) || peo_law_case_closed(p->ref, p->incident_id) ||
+            peo_is_suspect_in_arrest_session(p->slot) || p->is_cuffed || p->is_being_arrested ||
+            peo_ped_incapacitated(ctx, p->ref) || peo_ped_down_recovery(ctx, p->ref) ||
+            !peo_law_response(p, &call) || !call.visible ||
+            !peo_law_police_sight(ctx, p->ref, p->incident_id)) continue;
+        if (!peo_ped_is_fleeing(p->ref) && !(peo_ent_speed(p->ref) >= flee_min)) continue;
+        int assigned = 0;
+        int nonlethal = p->wanted_level <= 1 && !peo_ped_is_armed(p->ref, 4) &&
+                        !peo_ped_is_armed(p->ref, 1) && (cfg->arrest_nonlethal_force || !cfg->arrest_enabled);
+        for (int j = 0; j < cops && assigned < 3; ++j) {
+            const PeoPedSnap *cop = g_cops[j].cop;
+            if (!cop || cop->in_vehicle || cop->is_dead || cop->wanted_level ||
+                peo_ref_equal(cop->ref, ctx->duty_buddy) || peo_is_cop_in_arrest_session(cop->slot) ||
+                peo_ped_is_in_any_vehicle(cop->ref) || fighting_player(ctx, cop->ref)) continue;
+            if (peo_law_has_incident(cop->incident_id)) {
+                if (cop->incident_id != p->incident_id) continue;
+            } else if (!cfg->pursuit_idle_recruit) continue;
+            float d2 = peo_dist_sq(cop->pos, p->pos);
+            if (!(d2 <= 80.f * 80.f)) continue;
+            if (peo_ped_in_combat_with(cop->ref, p->ref) && d2 <= 45.f * 45.f) {
+                ++assigned;
+                continue;
+            }
+            PatrolResponse *last = police_assignment_last(cop->ref, now);
+            int same = last->cop_slot == cop->slot && peo_ref_equal(last->cop, cop->ref) &&
+                       peo_ref_equal(last->target, p->ref);
+            if (same && now - last->sent_ms < reissue && peo_ent_speed(cop->ref) >= 1.5f) {
+                ++assigned;
+                continue;
+            }
+            if (!peo_task_can_issue(cop->ref)) continue;
+            peo_ped_set_flee_attr(cop->ref, 0x7FF, 0);
+            if (nonlethal) {
+                peo_ped_holster(cop->ref);
+                peo_task_go_to_entity(cop->ref, p->ref, 10000, cfg->arrest_start_dist, 3.0f);
+            } else if (d2 <= 45.f * 45.f) {
+                peo_ped_register_target(cop->ref, p->ref);
+                peo_task_combat_ped(cop->ref, p->ref);
+            } else {
+                peo_task_go_to_entity(cop->ref, p->ref, 8000, 14.f, 3.0f);
+            }
+            *last = (PatrolResponse){
+                .cop = cop->ref, .target = p->ref, .cop_slot = cop->slot, .target_slot = p->slot,
+                .reported_ms = call.reported_ms, .sent_ms = now, .matched_ms = now,
+                .pos = call.pos, .incident = p->incident_id,
+                .order = nonlethal ? POLICE_APPROACH : POLICE_RESPOND
+            };
+            ++assigned;
+        }
+    }
+}
+
 /* Field findings compete in the same per-actor queue as shots, impacts
  * and civilian testimony. No direct dispatch, forced crime or blind tracking. */
 static void collect_duty_finding(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
@@ -1420,12 +1487,6 @@ void mod_police_ai_tick(const PeoFrameCtx *ctx) {
     tick_cordon(ctx, cfg, cops);
     if (cfg->crime_enabled) mod_npc_crime_prioritize_testimony(ctx);
     crime_reports_flush(ctx, cfg);
-    /* 仅保留玩家明确建立的警戒现场。普通追捕不征用警员。 */
-    if (native && !mod_callvcpd_active_anchor_count()) {
-        /* 撤销最后一个现场时也归还步警名额，不能等到下一次地点报警。 */
-        if (mod_police_ai_engaged_count()) police_assignment_reset_foot();
-        return;
-    }
     /* 立案、派警会进入原生逻辑。失去原人、原警员的快照不能再做视线查询或接敌。 */
     int kept = 0;
     for (int j = 0; j < cops; ++j) {
@@ -1435,6 +1496,12 @@ void mod_police_ai_tick(const PeoFrameCtx *ctx) {
         ++kept;
     }
     cops = kept;
+    /* 仅保留玩家明确建立的警戒现场；辅助模式另对正在逃逸的徒步通缉犯维持步警追捕。 */
+    if (native && !mod_callvcpd_active_anchor_count()) {
+        if (mod_police_ai_engaged_count()) police_assignment_reset_foot();
+        assist_foot_pursuit(ctx, cfg, cops);
+        return;
+    }
     for (int i = 0; i < AI_MAX_THREATS; ++i) {
         AiThreat *t = &g_threats[i];
         if (!peo_ref_valid(t->ref)) continue;

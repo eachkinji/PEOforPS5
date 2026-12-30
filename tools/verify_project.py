@@ -133,17 +133,22 @@ def check_task_dependencies(path, text):
             ERRORS.append(f'{path} 归还队员须走统一释放流程')
         return
     allowed = {
+        'law_events.c': {'clear'},
         'mod_police_ai.c': {'register_target', 'combat_ped', 'combat_hated', 'gang_run_to',
                             'go_to_entity', 'respond_to'},
-        'mod_pursuit.c': {'veh_drive_wander', 'veh_flee_coord'},
+        'mod_pursuit.c': {'veh_drive_wander', 'veh_flee_coord', 'veh_temp_action',
+                          'leave_any_vehicle', 'gang_run_to'},
         'callout_scene.c': {'veh_drive_wander', 'veh_flee_coord', 'veh_drive_to_dest', 'veh_chase',
                             'gang_run_to', 'gang_face', 'go_to_entity', 'stand_still', 'combat_ped',
                             'leave_any_vehicle', 'enter_vehicle'},
         # Player custody and assigned partner have disjoint authority.
         'duty_field.c': {'gang_run_to', 'veh_flee_coord', 'stand_still', 'hands_up', 'go_to_entity', 'leave_any_vehicle', 'enter_vehicle'},
         'duty_fleet.c': {'go_to_entity', 'follow_entity_aiming', 'leave_any_vehicle', 'enter_vehicle'},
-        'duty_backup.h': {'veh_drive_to_dest', 'veh_chase', 'leave_any_vehicle', 'go_to_entity'},
-        'pursuit_intercept.c': {'veh_drive_to_dest'},
+        'duty_backup.h': {'veh_drive_to_dest', 'veh_chase', 'leave_any_vehicle', 'go_to_entity',
+                          'combat_ped', 'register_target'},
+        'pursuit_intercept.c': {'veh_drive_to_dest', 'veh_chase', 'leave_any_vehicle',
+                                'enter_vehicle', 'go_to_entity', 'combat_ped', 'register_target'},
+        'pursuit_roadblock.c': {'stand_still', 'combat_ped', 'register_target', 'go_to_entity'},
     }
     extra = calls - allowed.get(path.name, set()) - {'can_issue'}
     if extra:

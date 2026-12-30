@@ -200,6 +200,8 @@ typedef struct PeoConfig {
     uint8_t  callout_mask;               /* bit per PeoCalloutFamily */
     uint32_t callout_min_sec;
     uint32_t callout_max_sec;
+    uint8_t  pursuit_roadblock_enabled;  /* [PursuitDispatch] 1=为2星及以上逃逸NPC动态布设路障 */
+    uint8_t  duty_wanted_music;          /* [callVCPD] 1=执勤时按主案通缉状态联动通缉音乐 */
 } PeoConfig;
 
 /* 宿主仅采样最后观察到的脚本阶段。阶段名不能代替故障栈。 */
@@ -248,6 +250,8 @@ typedef struct PeoTelemetry {
     PeoPhoneState phone;                /* FruitBasket 只读状态，在确认命令前同步 */
     PeoRadioBatch radio;                /* Only media metadata, never audio samples. */
     uint32_t hud_ticket;                /* One requested sheet part, zero when idle. */
+    uint8_t  duty_music_state;          /* enum PeoDutyMusicState: 0=OFF,1=LOW,2=HIGH,3=SEARCH */
+    uint8_t  duty_music_stars;          /* 当前执勤主案对应通缉星级 (0..5) */
 } PeoTelemetry;
 
 /* 环形日志缓冲（游戏内零文件 IO，直接由宿主周期刷盘到 /data/peo/resident.log） */
@@ -442,4 +446,6 @@ static inline void peo_config_set_defaults(PeoConfig *c) {
     c->callout_mask = 15;
     c->callout_min_sec = 75;
     c->callout_max_sec = 150;
+    c->pursuit_roadblock_enabled = 1;
+    c->duty_wanted_music = 1;
 }

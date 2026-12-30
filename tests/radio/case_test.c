@@ -199,6 +199,53 @@ int main(void) {
     external_slot=2;
     radio_case_snapshot(&world,&card,101);
     assert(card.key==101 && card.count==1 && card.groups==3);
-    puts("PASS radio case identity, active duty, player priority, verified factions and separate case counts");
+
+    /* Killed suspects stay in an active case roster (even after corpse despawn)
+     * and remain on the displayed primary card for its closing transition. */
+    world.mission_suspended = 1;
+    radio_case_snapshot(&world, &card, 0);
+    reset(3);
+    scenes[1] = scenes[2] = scenes[3] = 77;
+    world.player_on_duty = 1;
+    subject = world.peds[0].ref;
+    radio_case_snapshot(&world, &card, 0);
+    assert(card.count == 3 && card.key == 101 && card.assigned);
+    /* Lead suspect (slot 1) is shot dead and C4A cleared; slot 2 is cuffed; slot 3 flees. */
+    world.now_ms += 250;
+    world.peds[0].is_dead = 1;
+    world.peds[0].wanted_level = 0;
+    world.peds[0].incident_id = PEO_INCIDENT_NONE;
+    reports[1].reported_ms = 0;
+    reports[2].custody = 1;
+    subject = (PeoEntityRef){0};
+    radio_case_snapshot(&world, &card, 101);
+    assert(card.count == 3 && card.key == 101 && card.groups == 1);
+    assert(card.people[0].slot == 1 && card.people[0].killed == 1 && !card.people[0].custody);
+    assert(card.people[1].slot == 2 && card.people[1].custody == 1 && !card.people[1].killed);
+    assert(card.people[2].slot == 3 && !card.people[2].custody && !card.people[2].killed);
+    /* Corpse of slot 1 despawns from ped pool while slot 3 is still active -> slot 1 stays in roster! */
+    world.now_ms += 5000;
+    world.peds[0] = world.peds[1];
+    world.peds[1] = world.peds[2];
+    world.ped_count = 2;
+    radio_case_snapshot(&world, &card, 101);
+    assert(card.count == 3 && card.key == 101 && card.people[0].slot == 1 && card.people[0].killed == 1);
+    /* Remaining suspects are all killed (cuffed slot 2 leaves pool, slot 3 shot dead) -> closing hold. */
+    world.now_ms += 250;
+    world.peds[0] = world.peds[1];
+    world.ped_count = 1;
+    world.peds[0].is_dead = 1;
+    world.peds[0].wanted_level = 0;
+    world.peds[0].incident_id = PEO_INCIDENT_NONE;
+    reports[3].reported_ms = 0;
+    radio_case_snapshot(&world, &card, 101);
+    assert(card.count == 2 && card.key == 101 && card.assigned);
+    assert(card.people[0].killed == 1 && card.people[1].killed == 1);
+    /* After RADIO_CLOSE_HOLD_MS expires, all-dead finished case is garbage-collected. */
+    world.now_ms += RADIO_CLOSE_HOLD_MS + 100U;
+    radio_case_snapshot(&world, &card, 101);
+    assert(!card.count && !card.groups);
+
+    puts("PASS radio case identity, active duty, player priority, verified factions, killed roster and separate case counts");
     return 0;
 }

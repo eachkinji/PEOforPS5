@@ -9,18 +9,36 @@
 #include "callout_scene.h"
 #include "dispatch_radio.h"
 
+#define RADIO_CLOSE_HOLD_MS 2800U
+#define RADIO_SEEN_HOLD_MS  15000U
+
 typedef struct RadioCaseMember {
     PeoRadioPerson person;
-    uint32_t scene;
+    uint32_t scene, dead_ms;
     int32_t law;
     uint8_t ped, root, site, assigned, faction, confirmed;
 } RadioCaseMember;
 
+typedef struct RadioTrackedMember {
+    PeoEntityRef ref;
+    const void *ptr;
+    PeoRadioPerson person;
+    uint32_t scene, seen_ms, dead_ms;
+    int32_t law;
+    uint8_t site, assigned, faction, confirmed, dead_set, live;
+} RadioTrackedMember;
+
 typedef struct RadioCaseRank {
     PeoRadioSummary summary;
     uint32_t age, slot;
-    int score, root, continuing;
+    int score, root, continuing, shown_assigned;
 } RadioCaseRank;
+
+static struct {
+    PeoEntityRef player;
+    RadioTrackedMember items[PEO_RADIO_PERSON_CAP];
+    int count;
+} g_radio_track;
 
 static int radio_case_priority(const RadioCaseRank *a, const RadioCaseRank *b) {
     if (a->score != b->score) return a->score > b->score;
@@ -40,6 +58,25 @@ static int radio_case_before(const PeoRadioPerson *a, const PeoRadioPerson *b, u
     return a->slot < b->slot;
 }
 
+static void radio_track_remove(int idx) {
+    if (idx < 0 || idx >= g_radio_track.count) return;
+    g_radio_track.items[idx] = g_radio_track.items[--g_radio_track.count];
+}
+
+static void radio_case_union(RadioCaseMember *members, int count, RadioCaseMember *m) {
+    /* 已核实的交火现场可连接两个帮派。各类标识分开比较，绝不按距离并案。 */
+    for (int j = 0; j < count; ++j) {
+        const RadioCaseMember *other = &members[j];
+        if (m->root == other->root || (m->person.incident != other->person.incident &&
+            !(m->scene && m->scene == other->scene) &&
+            !(m->site && m->site == other->site))) continue;
+        int prev = m->root;
+        m->root = other->root;
+        for (int k = 0; k <= count; ++k)
+            if (members[k].root == prev) members[k].root = m->root;
+    }
+}
+
 static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32_t previous) {
     /* 每次仅访问本帧填入的前 n 项，不缓存上帧的在逃人员。 */
     static RadioCaseMember members[PEO_MAX_SCANNED_PEDS];
@@ -47,10 +84,19 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
     if (!out) return;
     *out = (PeoRadioCase){0};
     if (!ctx || !ctx->player_valid || !peo_ref_valid(ctx->player_ref) || ctx->mission_suspended ||
-        ctx->ped_count < 0 || ctx->ped_count > PEO_MAX_SCANNED_PEDS) return;
+        ctx->ped_count < 0 || ctx->ped_count > PEO_MAX_SCANNED_PEDS) {
+        g_radio_track.count = 0;
+        g_radio_track.player = (PeoEntityRef){0};
+        return;
+    }
+    if (!peo_ref_equal(g_radio_track.player, ctx->player_ref)) {
+        g_radio_track.count = 0;
+        g_radio_track.player = ctx->player_ref;
+    }
     /* The player's own wanted level is only a mode signal. Never count the
      * player among NPC stars or attach an unrelated NPC incident to it. */
     if (ctx->player_wanted_level) {
+        g_radio_track.count = 0;
         out->player_wanted = ctx->player_wanted_level;
         int found = 0, known = 0;
         for (int i = 0; i < ctx->ped_count; ++i) {
@@ -75,6 +121,7 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
         }
         return;
     }
+    for (int k = 0; k < g_radio_track.count; ++k) g_radio_track.items[k].live = 0;
     for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *p = &ctx->peds[i];
         PeoDutyCase c = {0};
@@ -106,24 +153,97 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
             .person = {.incident = c.incident, .slot = p->slot, .crime = c.crime,
                 .reported_ms = c.reported_ms, .last_sight_ms = c.last_sight_ms,
                 .stars = c.stars, .visible = c.visible, .custody = c.custody,
-                .in_vehicle = c.visible && !c.custody ? (p->in_vehicle ? 2 : 1) : 0},
+                .in_vehicle = c.visible && !c.custody ? (p->in_vehicle ? 2 : 1) : 0, .killed = 0},
             .scene = scene, .law = patrol_progress_native_case(ctx, p),
             .ped = (uint8_t)i, .root = (uint8_t)n, .site = site, .assigned = (uint8_t)assigned,
             .faction = site_faction ? site_faction : faction, .confirmed=!!confirmed
         };
-        /* 已核实的交火现场可连接两个帮派。各类标识分开比较，绝不按距离并案。 */
-        for (j = 0; j < n; ++j) {
-            const RadioCaseMember *other = &members[j];
-            if (m->root == other->root || (m->person.incident != other->person.incident &&
-                !(m->scene && m->scene == other->scene) &&
-                !(m->site && m->site == other->site))) continue;
-            int prev = m->root;
-            m->root = other->root;
-            for (int k = 0; k < n; ++k)
-                if (members[k].root == prev) members[k].root = m->root;
-        }
+        radio_case_union(members, n, m);
         ++n;
+
+        int tk = -1;
+        for (int k = 0; k < g_radio_track.count; ++k) {
+            if (g_radio_track.items[k].person.slot == p->slot ||
+                peo_ref_equal(g_radio_track.items[k].ref, p->ref)) {
+                tk = k;
+                break;
+            }
+        }
+        if (tk < 0) {
+            if (g_radio_track.count < PEO_RADIO_PERSON_CAP) {
+                tk = g_radio_track.count++;
+            } else {
+                tk = 0;
+                for (int k = 1; k < g_radio_track.count; ++k)
+                    if (ctx->now_ms - g_radio_track.items[k].seen_ms >
+                        ctx->now_ms - g_radio_track.items[tk].seen_ms) tk = k;
+            }
+        }
+        g_radio_track.items[tk] = (RadioTrackedMember){
+            .ref = p->ref, .ptr = p->ptr, .person = m->person, .scene = m->scene,
+            .seen_ms = ctx->now_ms, .dead_ms = 0, .law = m->law, .site = m->site,
+            .assigned = m->assigned, .faction = m->faction, .confirmed = m->confirmed,
+            .dead_set = 0, .live = 1
+        };
     }
+
+    /* 核对曾入册的嫌犯是否被击毙：仅对同一实体确认死亡后保留击毙状态；存活消星或换代立即移除。 */
+    for (int k = 0; k < g_radio_track.count; ) {
+        if (g_radio_track.items[k].live) { ++k; continue; }
+        RadioTrackedMember *t = &g_radio_track.items[k];
+        const PeoPedSnap *found = NULL;
+        for (int i = 0; i < ctx->ped_count; ++i) {
+            const PeoPedSnap *p = &ctx->peds[i];
+            if (p->slot == t->person.slot || peo_ref_equal(p->ref, t->ref)) {
+                found = p;
+                break;
+            }
+        }
+        if (found) {
+            int same = found->slot == t->person.slot && found->ptr == t->ptr &&
+                       peo_ref_equal(found->ref, t->ref) && !found->is_player &&
+                       !found->is_partner && !found->is_cop && found->ptr != ctx->player_ptr;
+            if (!same || !found->is_dead) {
+                radio_track_remove(k);
+                continue;
+            }
+            t->person.killed = 1;
+            t->person.custody = 0;
+            t->person.visible = 0;
+            t->person.in_vehicle = 0;
+            if (!t->dead_set) {
+                t->dead_ms = ctx->now_ms;
+                t->dead_set = 1;
+            }
+            t->seen_ms = ctx->now_ms;
+            ++k;
+        } else if (!t->person.killed && ctx->now_ms - t->seen_ms > RADIO_SEEN_HOLD_MS) {
+            radio_track_remove(k);
+        } else {
+            ++k;
+        }
+    }
+
+    int track_member[PEO_RADIO_PERSON_CAP];
+    for (int k = 0; k < g_radio_track.count; ++k) {
+        track_member[k] = -1;
+        const RadioTrackedMember *t = &g_radio_track.items[k];
+        if (!t->person.killed || n >= PEO_MAX_SCANNED_PEDS) continue;
+        int dup = 0;
+        for (int j = 0; j < n; ++j)
+            if (members[j].person.slot == t->person.slot) { dup = 1; break; }
+        if (dup) continue;
+        RadioCaseMember *m = &members[n];
+        *m = (RadioCaseMember){
+            .person = t->person, .scene = t->scene, .dead_ms = t->dead_ms, .law = -1,
+            .ped = 0, .root = (uint8_t)n, .site = t->site,
+            .assigned = ctx->player_on_duty ? t->assigned : 0,
+            .faction = t->faction, .confirmed = t->confirmed
+        };
+        radio_case_union(members, n, m);
+        track_member[k] = n++;
+    }
+
     _Static_assert(PEO_RADIO_PERSON_CAP >= PEO_MAX_SCANNED_PEDS, "radio member capacity");
     _Static_assert(PEO_MAX_SCANNED_PEDS <= 256 && PEO_SCENE_CAP <= 255, "radio index capacity");
     if (!n) return;
@@ -146,22 +266,50 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
         }
         if (!ambiguous && (root>=0 || external>=0)) m->root=(uint8_t)(root>=0?root:external);
     }
+
+    uint8_t valid_root[PEO_MAX_SCANNED_PEDS] = {0};
+    for (int i = 0; i < n; ++i) {
+        if (members[i].root != i) continue;
+        int has_living = 0, matches_prev = 0;
+        uint32_t latest_dead = 0;
+        int any_dead = 0;
+        for (int j = 0; j < n; ++j) {
+            if (members[j].root != i) continue;
+            const PeoRadioPerson *p = &members[j].person;
+            if (!p->killed) has_living = 1;
+            else if (!any_dead || ctx->now_ms - members[j].dead_ms < ctx->now_ms - latest_dead) {
+                latest_dead = members[j].dead_ms;
+                any_dead = 1;
+            }
+            if (previous && p->incident == previous) matches_prev = 1;
+        }
+        if (has_living || (matches_prev && any_dead && ctx->now_ms - latest_dead <= RADIO_CLOSE_HOLD_MS))
+            valid_root[i] = 1;
+    }
+    /* 已无存活同伙且不再处于当前主卡结案过渡期的击毙记录立即回收。 */
+    for (int k = g_radio_track.count - 1; k >= 0; --k) {
+        if (!g_radio_track.items[k].person.killed) continue;
+        int mi = track_member[k];
+        if (mi < 0 || !valid_root[members[mi].root]) radio_track_remove(k);
+    }
+
     /* Equal-priority arrivals stay below the current open case. Only a
      * matching incident in this fresh sample can keep the previous focus. */
     RadioCaseRank top[3];
     int kept = 0;
     for (int i = 0; i < n; ++i) {
-        if (members[i].root != i) continue;
+        if (members[i].root != i || !valid_root[i]) continue;
         ++out->groups;
-        int assigned = 0;
+        int assigned = 0, has_living = 0;
         RadioCaseRank rank = {.age=UINT32_MAX, .root=i};
         PeoRadioPerson lead = {0};
         for (int j = 0; j < n; ++j) {
             if (members[j].root != i) continue;
             const PeoRadioPerson *p = &members[j].person;
             if (previous && p->incident==previous) rank.continuing=1;
-            if (p->custody) ++rank.summary.held;
-            else ++rank.summary.active;
+            if (p->killed) ++rank.summary.killed;
+            else if (p->custody) { ++rank.summary.held; has_living = 1; }
+            else { ++rank.summary.active; has_living = 1; }
             if (members[j].assigned > assigned) assigned = members[j].assigned;
             if ((p->reported_ms || p->crime) && ctx->now_ms - p->reported_ms < rank.age)
                 rank.age = ctx->now_ms - p->reported_ms;
@@ -171,8 +319,10 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
         if (!rank.summary.active) rank.continuing=0;
         rank.summary.crime = lead.crime;
         rank.slot = lead.slot;
-        rank.score = assigned*4 + 2*!!rank.summary.active +
-                     (rank.summary.active+rank.summary.held > 1);
+        rank.shown_assigned = assigned;
+        int rank_assigned = has_living ? assigned : 0;
+        unsigned total_members = rank.summary.active + rank.summary.held + rank.summary.killed;
+        rank.score = rank_assigned*4 + 2*!!rank.summary.active + (total_members > 1);
         int pos = kept;
         while (pos && radio_case_priority(&rank,&top[pos-1])) {
             if (pos < 3) top[pos] = top[pos-1];
@@ -181,15 +331,17 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
         if (pos < 3) top[pos] = rank;
         if (kept < 3) ++kept;
     }
-    out->assigned = top[0].score >= 4;
+    if (!kept) return;
+    out->assigned = top[0].shown_assigned >= 1;
     out->key = top[0].summary.key;
     for (int i = 1; i < kept; ++i) out->other[out->other_count++] = top[i].summary;
     int mixed = 0, uncertain = 0;
     uint8_t side_a = 0, side_b = 0;
     for (int i = 0; i < n; ++i) {
         const RadioCaseMember *m = &members[i];
+        if (!valid_root[m->root]) continue;
         if (m->root != top[0].root) {
-            if (!m->person.custody) ++out->other_stars[m->person.stars-1];
+            if (!m->person.custody && !m->person.killed) ++out->other_stars[m->person.stars-1];
             continue;
         }
         if (!m->faction) uncertain = 1;
