@@ -509,8 +509,9 @@ static void booking_via_dispatch(void) {
     int32_t *v = refresh_shift(0);
     assert(v[PH_DUTY_REASON] == DUTY_OK && v[PH_DUTY_POST] == 6);
     assert(mod_duty_command(&frame, PH_DUTY_SET, v[PH_DUTY_KEY]));
-    int token = refresh_shift(26000)[PH_DUTY_OFFER];
-    assert(token && mod_duty_command(&frame, PH_DUTY_ACCEPT, token));
+    /* 免接单直派模式：上岗后首帧刷新即自动绑定当前活跃嫌犯为主案，无需手动接警 */
+    int token = refresh_shift(250)[PH_DUTY_SELECTED];
+    assert(token && !v[PH_DUTY_OFFER]);
     cleared_officer = 0;
     frame.player_wanted_level = 1;
     assert(refresh_shift(300)[PH_DUTY_SELECTED] == token);
@@ -536,7 +537,52 @@ static void booking_via_dispatch(void) {
     puts("PASS dispatch -> field custody -> delayed booking, single payment and shift end");
 }
 
+static void test_field_anim_and_down_cuff(void) {
+    /* 1. 停稳满 600ms 后无需额外点投降即可直接双人上铐 */
+    start();
+    mock_scene.allow = 1;
+    assert(command(PH_DUTY_STOP, 0));
+    advance(200);
+    assert(duty_field_stage() == DUTY_F_STOPPED);
+    assert(!command(PH_DUTY_CUFF, 0)); /* 刚停稳未满 600ms */
+    advance(650);
+    assert(command(PH_DUTY_CUFF, 0));
+    assert(mock_scene.starts == 1 && mock_scene.last_player == 1 && mock_scene.last_prone == 0);
+    assert(duty_field_stage() == DUTY_F_HANDS_UP);
+    advance(3000); /* 动画播放超过 2 秒普通回读窗口不会被误踢 */
+    assert(duty_field_stage() == DUTY_F_HANDS_UP && !m.cuffs_off);
+    mock_scene.applied = 1;
+    m.cuffed = 1;
+    mock_scene.state = ARREST_SCENE_DONE;
+    advance(200);
+    assert(duty_field_stage() == DUTY_F_CUFFED && mock_scene.consumes == 1);
+
+    /* 2. 嫌犯遭电击倒地时，玩家靠近可直接发起倒地跪压上铐，下岗中断强制脱附 */
+    start();
+    mock_scene.allow = 1;
+    m.stunned = 1;
+    m.pos[SUS].x = frame.peds[0].pos.x = 2.4f;
+    assert(command(PH_DUTY_CUFF, 0));
+    assert(mock_scene.starts == 1 && mock_scene.last_player == 1 && mock_scene.last_prone == 1);
+    assert(duty_field_owns(REF(SUS)) && duty_field_stage() == DUTY_F_HANDS_UP);
+    frame.player_on_duty = 0;
+    advance(200);
+    assert(mock_scene.cancels == 1 && !duty_field_owns(REF(SUS)));
+
+    /* 3. 动画回退时自动走常规手铐回读兜底 */
+    start();
+    mock_scene.allow = 1;
+    assert(command(PH_DUTY_SURRENDER, 0));
+    advance(650);
+    assert(command(PH_DUTY_CUFF, 0) && mock_scene.starts == 1 && !m.cuffed);
+    mock_scene.state = ARREST_SCENE_FALLBACK;
+    advance(200);
+    assert(mock_scene.consumes == 1 && m.cuffed && duty_field_stage() == DUTY_F_CUFFED);
+    puts("PASS player field standing/prone cuff scene, direct cuff after stop and fallback");
+}
+
 int main(void) {
+    test_field_anim_and_down_cuff();
     booking_via_dispatch();
     manual_via_dispatch();
     rejection();

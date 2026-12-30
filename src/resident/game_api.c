@@ -2,9 +2,13 @@
  * PS5 GTA VI 底层引擎数据访问、ECS 法律组件操作与 Native 封装实现
  */
 #include "game_api.h"
+#include "bodycam_badges.h"
+#include "gang_models.h"
 #include "task_policy.h"
 #include "ps5_offsets.h"
 #include "ps5_natives.h"
+
+static uint8_t g_takeover_switch_guard = 0U;
 
 PeoSharedArrestSlot g_peo_shared_arrests[PEO_MAX_ARREST_SLOTS];
 
@@ -262,7 +266,7 @@ int peo_ped_is_ambient(PeoEntityRef ref) {
 int peo_mission_active(void) {
     uint8_t flag = *(volatile uint8_t *)(uintptr_t)PS5_VA(PS5_RVA_MISSION_FLAG);
     return flag != 0 || (g_current_frame && g_current_frame->player_valid &&
-        (peo_nat_bool(NAT_STREAMING_IS_PLAYER_SWITCH_IN_PROGRESS, NULL, 0) ||
+        ((!g_takeover_switch_guard && peo_nat_bool(NAT_STREAMING_IS_PLAYER_SWITCH_IN_PROGRESS, NULL, 0)) ||
          peo_nat_bool(NAT_ANIMSCENE__IS_CUTSCENE_PLAYING, NULL, 0)));
 }
 
@@ -937,29 +941,35 @@ uint64_t peo_pick_loaded_civilian_model(const PeoFrameCtx *ctx) {
     if (!ctx) return 0ULL;
 
     /* 1. 优先复用本局已实测安全生成过且仍驻留内存的标准平民模型 */
-    if (g_last_good_civ_model && peo_model_is_loaded_u64(g_last_good_civ_model)) {
+    if (g_last_good_civ_model &&
+        g_last_good_civ_model != 0xfbf1dae41545b75dULL &&
+        g_last_good_civ_model != 0x6b13b6b43f959856ULL &&
+        !gang_model_faction(g_last_good_civ_model) &&
+        peo_model_is_loaded_u64(g_last_good_civ_model)) {
         return g_last_good_civ_model;
     }
 
-    /* 2. 严格复刻 callVCPD.asi：优先挑选步行、未通缉、默认关系组为 CIVMALE/CIVFEMALE 且已加载的普通平民 */
-    uint64_t fallback_key = 0ULL;
+    /* 2. 严格只接受默认关系组为 CIVMALE/CIVFEMALE 且非主角非帮派的已加载普通平民模型 */
     for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *p = &ctx->peds[i];
         if (p->is_player || p->is_partner || p->is_cop || p->is_dead) continue;
-        if (p->wanted_level > 0 || p->is_cuffed || p->in_vehicle) continue;
+        if (p->wanted_level > 0 || p->is_cuffed) continue;
         if (peo_is_virtual_anchor_slot(p->slot) || peo_is_gang_member_slot(p->slot) || peo_is_suspect_in_arrest_session(p->slot)) continue;
         if (!peo_ped_is_human(p->ref)) continue;
 
         uint64_t model_key = peo_ent_model(p->ref);
-        if (!model_key || !peo_model_is_loaded_u64(model_key)) continue;
+        if (!model_key ||
+            model_key == 0xfbf1dae41545b75dULL ||
+            model_key == 0x6b13b6b43f959856ULL ||
+            gang_model_faction(model_key) ||
+            !peo_model_is_loaded_u64(model_key)) continue;
 
         uint32_t def_rel = peo_ped_get_default_rel_group(p->ref);
         if (def_rel == PEO_REL_CIVMALE || def_rel == PEO_REL_CIVFEMALE) {
             return model_key;
         }
-        if (!fallback_key) fallback_key = model_key;
     }
-    return fallback_key;
+    return 0ULL;
 }
 
 static int finish_ped_request(PeoAsyncPedSpawn *req, int result) {
@@ -1715,6 +1725,40 @@ void peo_ped_set_can_law_arrest(PeoEntityRef ref, int allow) {
     peo_nat_void(NAT_LAW__SET_CAN_LAW_ARREST_PED, args, 3);
 }
 
+/* 在持锁状态下为角色启用 ECS 0x2002a 擒抱允许标志，对齐 CTaskArrestPed 0x079E43F4 逻辑。 */
+static void allow_grapple_locked(PeoEntityRef ref) {
+    uint8_t *ped = (uint8_t *)peo_resolve_entity_ref(&ref);
+    if (!peo_ptr_ok(ped) || ped[OFF_ENTITY_TYPE_BYTE] != 3U) return;
+    uint32_t slot = peo_entity_slot(ped);
+    if (!slot) return;
+    typedef uint8_t *(*GetGrappleFn)(uint32_t);
+    GetGrappleFn get_fn = (GetGrappleFn)(uintptr_t)PS5_VA(PS5_RVA_FN_GET_GRAPPLE_COMP);
+    uint8_t *comp = get_fn(slot);
+    if (!peo_ptr_ok(comp)) {
+        void *ecs_mgr = *(void *const *)(uintptr_t)PS5_VA(PS5_RVA_ECS_MANAGER);
+        if (peo_ptr_ok(ecs_mgr)) {
+            uint16_t attach_key = *(const uint16_t *)(ped + OFF_ENTITY_ATTACH_KEY);
+            typedef void *(*AttachCompFn)(void *, void *, uint32_t, uint32_t,
+                                          uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+            ((AttachCompFn)(uintptr_t)PS5_VA(PS5_RVA_FN_ATTACH_COMP))(
+                ecs_mgr, ped, (uint32_t)attach_key, PEO_ECS_COMP_GRAPPLE_ID, 1U, 1U, 1U, 1U, 5U);
+            comp = get_fn(slot);
+        }
+    }
+    if (peo_ptr_ok(comp)) comp[OFF_GRAPPLE_COMP_FLAGS] |= 4U;
+}
+
+static void clear_hands_up_bb_locked(uint32_t slot) {
+    if (!slot) return;
+    typedef uint8_t *(*GetBbFn)(uint32_t);
+    typedef void (*ClearKeyFn)(void *, uint64_t);
+    uint8_t *bb_comp = ((GetBbFn)(uintptr_t)PS5_VA(PS5_RVA_FN_GET_BB_COMP))(slot);
+    if (!peo_ptr_ok(bb_comp)) return;
+    ClearKeyFn clr = (ClearKeyFn)(uintptr_t)PS5_VA(PS5_RVA_FN_BB_CLEAR_KEY);
+    clr(bb_comp + OFF_BB_COMP_BLACKBOARD, PEO_BB_KEY_HANDS_UP_1);
+    clr(bb_comp + OFF_BB_COMP_BLACKBOARD, PEO_BB_KEY_HANDS_UP_2);
+}
+
 int peo_ped_set_handcuffs(PeoEntityRef ref, int enable) {
     /* 此版 SET_ENABLE_HANDCUFFS 的 flag=0 路径会解引用组件 +8，
      * 没有组件或槽被回收时不能调用。成功与否由后续 IS_PED_CUFFED 确认。 */
@@ -1727,6 +1771,7 @@ int peo_ped_set_handcuffs(PeoEntityRef ref, int enable) {
             typedef uint8_t *(*CuffFn)(uint32_t);
             uint8_t *comp = ((CuffFn)(uintptr_t)PS5_VA(PS5_RVA_FN_GET_CUFF_COMP))(slot);
             if (peo_ptr_ok(comp) && (*(uintptr_t *)(comp + 8) & ~(uintptr_t)15) == (uintptr_t)ped) {
+                if (enable) clear_hands_up_bb_locked(slot);
                 ok = 1;
             }
         }
@@ -2037,10 +2082,14 @@ void peo_ped_holster(PeoEntityRef ped) {
 
 /* 01.002.001 的 TASK_GRAPPLE 接受一槽，指向包含两份完整引用的请求。
  * +0x20 选择直接配对，+0x24 为近身动作，+0x2c 为速度。游戏构建 Task 0x89。
- * 返回值只证明脚本请求已发出，实际配对和手铐必须分别回读。 */
+ * 下发前为双方准备 ECS 0x2002a 允许抓握位，否则引擎常直接拒绝配对。 */
 int peo_task_standing_arrest(PeoEntityRef cop, PeoEntityRef suspect) {
     if (!peo_ref_valid(cop) || !peo_ref_valid(suspect) || peo_ref_equal(cop, suspect)) return 0;
-    _Alignas(16) uint64_t request[10] = {
+    native_lock_take();
+    allow_grapple_locked(cop);
+    allow_grapple_locked(suspect);
+    native_lock_drop();
+    _Alignas(16) uint64_t request[14] = {
         cop.lo, cop.hi, suspect.lo, suspect.hi,
         1ULL | ((uint64_t)PEO_ARREST_STANDING_ACTION << 32),
         (uint64_t)peo_f2u(1.f) << 32
@@ -2139,11 +2188,122 @@ void peo_task_knocked_out_duration(PeoEntityRef ped, int ms) {
     task_dispatch(ped, (PeoEntityRef){0}, __func__, NAT_TASK__TASK_KNOCKED_OUT_SET_DURATION, args, 3, 0);
 }
 
+void peo_task_wake_knocked_out(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t tuning_args[3] = { ped.lo, ped.hi, (uint64_t)peo_f2u(0.f) };
+    peo_nat_void(PS5_RVA_NAT_TASK_KO_SET_TUNING, tuning_args, 3);
+    uint64_t ko_args[4] = { ped.lo, ped.hi, 0ULL, 0ULL };
+    task_dispatch(ped, (PeoEntityRef){0}, __func__, PS5_RVA_NAT_TASK_KNOCKED_OUT, ko_args, 4, 0);
+    uint64_t dur_args[3] = { ped.lo, ped.hi, 0ULL };
+    task_dispatch(ped, (PeoEntityRef){0}, __func__, NAT_TASK__TASK_KNOCKED_OUT_SET_DURATION, dur_args, 3, 0);
+}
+
 /* RequestPedGetUp 是一次起身请求。参数为实体引用、三个整型默认值和过渡秒数。
  * 返回值仅表示已派发，实际起身仍由拘捕状态机确认。 */
 int peo_task_request_getup(PeoEntityRef ped) {
     uint64_t args[6] = {ped.lo, ped.hi, 0, 0, 0, peo_f2u(0.125f)};
     return task_dispatch(ped, (PeoEntityRef){0}, __func__, NAT_TASK__GIVE_PED_GETUP_OVERRIDE, args, 6, 0);
+}
+
+int peo_anim_dict_ready(uint32_t dict_hash) {
+    if (!dict_hash) return 0;
+    uint64_t args[1] = { (uint64_t)dict_hash };
+    if (peo_nat_bool(PS5_RVA_NAT_HAS_ANIM_DICT_LOADED, args, 1)) return 1;
+    peo_nat_void(PS5_RVA_NAT_REQUEST_ANIM_DICT, args, 1);
+    return peo_nat_bool(PS5_RVA_NAT_HAS_ANIM_DICT_LOADED, args, 1);
+}
+
+void peo_anim_dict_remove(uint32_t dict_hash) {
+    if (!dict_hash) return;
+    uint64_t args[1] = { (uint64_t)dict_hash };
+    peo_nat_void(PS5_RVA_NAT_REMOVE_ANIM_DICT, args, 1);
+}
+
+int peo_anim_play(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash,
+                  float from_phase, float rate, float blend_in, float blend_out,
+                  uint32_t flags, int under) {
+    if (!peo_ref_valid(ent) || !dict_hash || !clip_hash) return 0;
+    _Alignas(16) uint8_t params[0x90];
+    peo_memset(params, 0, sizeof(params));
+    uint32_t u_one = peo_f2u(1.0f);
+    uint32_t u_from = peo_f2u(from_phase);
+    uint32_t u_rate = peo_f2u(rate);
+    uint32_t u_in = peo_f2u(blend_in);
+    uint32_t u_out = peo_f2u(blend_out);
+    uint32_t u_ms = (uint32_t)-1;
+    uint32_t u_slot = under ? 0U : 1U;
+    uint32_t u_neg1 = peo_f2u(-1.0f);
+    peo_memcpy(params + 0x08, &dict_hash, 4);
+    peo_memcpy(params + 0x0C, &clip_hash, 4);
+    peo_memcpy(params + 0x10, &u_from, 4);
+    peo_memcpy(params + 0x14, &u_rate, 4);
+    peo_memcpy(params + 0x18, &u_one, 4);
+    peo_memcpy(params + 0x20, &u_in, 4);
+    peo_memcpy(params + 0x24, &u_out, 4);
+    peo_memcpy(params + 0x28, &u_ms, 4);
+    peo_memcpy(params + 0x38, &flags, 4);
+    peo_memcpy(params + 0x40, &u_slot, 4);
+    peo_memcpy(params + 0x50, &u_neg1, 4);
+    uint64_t args[3] = { ent.lo, ent.hi, (uint64_t)(uintptr_t)params };
+    return task_dispatch(ent, (PeoEntityRef){0}, __func__, PS5_RVA_NAT_PLAY_SCRIPTED_ANIM, args, 3, 0);
+}
+
+int peo_anim_is_playing(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash) {
+    if (!peo_ref_valid(ent) || !dict_hash || !clip_hash) return 0;
+    uint64_t args[5] = { ent.lo, ent.hi, (uint64_t)dict_hash, (uint64_t)clip_hash, 3ULL };
+    return peo_nat_bool(PS5_RVA_NAT_IS_PLAYING_ANIM, args, 5);
+}
+
+float peo_anim_current_time(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash) {
+    if (!peo_ref_valid(ent) || !dict_hash || !clip_hash) return -1.0f;
+    uint64_t args[4] = { ent.lo, ent.hi, (uint64_t)dict_hash, (uint64_t)clip_hash };
+    return peo_nat_f32(PS5_RVA_NAT_GET_ANIM_TIME, args, 4);
+}
+
+void peo_anim_stop(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash) {
+    if (!peo_ref_valid(ent) || !dict_hash || !clip_hash) return;
+    if (!peo_anim_is_playing(ent, dict_hash, clip_hash)) return;
+    uint64_t args[5] = { ent.lo, ent.hi, (uint64_t)dict_hash, (uint64_t)clip_hash, (uint64_t)peo_f2u(-4.0f) };
+    peo_nat_void(PS5_RVA_NAT_STOP_ANIM_TASK, args, 5);
+}
+
+void peo_ent_attach_to_entity(PeoEntityRef child, PeoEntityRef parent, int bone,
+                              PeoVec3 offset, PeoVec3 rot_rad) {
+    if (!peo_ref_valid(child) || !peo_ref_valid(parent) || peo_ref_equal(child, parent)) return;
+    uint64_t args[14] = {
+        child.lo, child.hi,
+        parent.lo, parent.hi,
+        (uint64_t)(int64_t)bone,
+        peo_pack_xy(offset.x, offset.y), peo_pack_z(offset.z),
+        peo_pack_xy(rot_rad.x, rot_rad.y), peo_pack_z(rot_rad.z),
+        0ULL, 0ULL, 0ULL, 0ULL, 2ULL
+    };
+    peo_nat_void(PS5_RVA_NAT_ATTACH_ENTITY, args, 14);
+}
+
+void peo_ent_detach(PeoEntityRef ent) {
+    if (!peo_ref_valid(ent)) return;
+    if (!peo_ent_is_attached(ent)) return;
+    uint64_t args[4] = { ent.lo, ent.hi, 1ULL, 1ULL };
+    peo_nat_void(PS5_RVA_NAT_DETACH_ENTITY, args, 4);
+}
+
+int peo_ent_is_attached(PeoEntityRef ent) {
+    if (!peo_ref_valid(ent)) return 0;
+    uint64_t args[2] = { ent.lo, ent.hi };
+    return peo_nat_bool(PS5_RVA_NAT_IS_ENTITY_ATTACHED, args, 2);
+}
+
+void peo_ent_set_no_collision(PeoEntityRef a, PeoEntityRef b, int this_frame_only) {
+    if (!peo_ref_valid(a) || !peo_ref_valid(b) || peo_ref_equal(a, b)) return;
+    uint64_t args[5] = { a.lo, a.hi, b.lo, b.hi, this_frame_only ? 1ULL : 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_NO_COLLISION, args, 5);
+}
+
+void peo_ped_set_can_ragdoll(PeoEntityRef ped, int enable) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, enable ? 1ULL : 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_CAN_RAGDOLL, args, 3);
 }
 
 int peo_veh_seat_free(PeoEntityRef veh, int seat) {
@@ -2440,27 +2600,109 @@ void peo_audio_sb_sound_cleanup(int32_t sound_id) {
     peo_nat_void(NAT_AUDIO__AUDIO_SOUNDBANK_SOUND_CLEANUP, args, 1);
 }
 
-int peo_audio_music_trigger(const char *event_name) {
-    if (!event_name || !*event_name) return 0;
-#if PS5_RVA_OPT_MUSIC_TRIGGER
-    uint64_t args[1] = { (uint64_t)(uintptr_t)event_name };
-#if PS5_RVA_OPT_MUSIC_PREPARE
-    peo_nat_bool(PS5_RVA_OPT_MUSIC_PREPARE, args, 1);
-#endif
-    return peo_nat_bool(PS5_RVA_OPT_MUSIC_TRIGGER, args, 1);
-#else
-    return 0;
-#endif
+/* ==================== 游戏原版动态通缉音乐引擎封装 ==================== */
+static void *g_last_wanted_score = NULL;
+
+void peo_audio_wanted_music_invalidate(void) {
+    g_last_wanted_score = NULL;
 }
 
-int peo_audio_music_cancel(const char *event_name) {
-    if (!event_name || !*event_name) return 0;
-#if PS5_RVA_OPT_MUSIC_CANCEL
-    uint64_t args[1] = { (uint64_t)(uintptr_t)event_name };
-    return peo_nat_bool(PS5_RVA_OPT_MUSIC_CANCEL, args, 1);
-#else
-    return 0;
-#endif
+int peo_audio_music_is_playing(void) {
+    return peo_nat_bool(PS5_RVA_NAT_AUDIO_IS_MUSIC, NULL, 0);
+}
+
+static uint32_t resolve_wanted_score_ref(const void *score, uint32_t offset) {
+    if (!peo_ptr_ok(score)) return 0xFFFFFFFFU;
+    typedef uint32_t (*ResolveAudioRefFn)(uint32_t);
+    uint32_t packed = *(const uint32_t *)((const uint8_t *)score + offset);
+    uint32_t resolved = ((ResolveAudioRefFn)(uintptr_t)PS5_VA(PS5_RVA_FN_AUDIO_RESOLVE_REF))(packed);
+    return (resolved + 2U >= 3U) ? resolved : 0xFFFFFFFFU;
+}
+
+static int trigger_music_evt_ref(void *mgr, uint32_t meta_ref) {
+    if (!peo_ptr_ok(mgr) || meta_ref + 2U < 3U) return 0;
+    typedef void (*MusicCtxInitFn)(uint32_t *);
+    typedef uint8_t (*TriggerMusicEvtFn)(void *, const uint32_t *, const void *);
+    _Alignas(16) struct {
+        uint64_t cb;
+        uint32_t script_id;
+        uint32_t pad;
+    } ctx;
+    ctx.cb = 0ULL;
+    ctx.script_id = 0U;
+    ctx.pad = 0U;
+    uint32_t ref_local = meta_ref;
+    native_lock_take();
+    ((MusicCtxInitFn)(uintptr_t)PS5_VA(PS5_RVA_FN_MUSIC_CTX_INIT))(&ctx.script_id);
+    uint8_t ok = ((TriggerMusicEvtFn)(uintptr_t)PS5_VA(PS5_RVA_FN_MUSIC_TRIGGER_EVT))(
+        (uint8_t *)mgr + OFF_MUSIC_MGR_EVENTS, &ref_local, &ctx);
+    native_lock_drop();
+    return ok != 0U ? 1 : 0;
+}
+
+static void *read_music_mgr_idle_wanted(void **out_score) {
+    if (out_score) *out_score = NULL;
+    void *mgr = *(void *volatile *)(uintptr_t)PS5_VA(PS5_RVA_MUSIC_MGR);
+    if (!peo_ptr_ok(mgr)) return NULL;
+    uint32_t native_state = *(const volatile uint32_t *)((const uint8_t *)mgr + OFF_MUSIC_MGR_WANTED_STATE);
+    if (native_state != 0U && native_state != 2U) return NULL;
+    void *score = *(void *volatile *)((const uint8_t *)mgr + OFF_MUSIC_MGR_WANTED_SCORE);
+    if (out_score && peo_ptr_ok(score)) *out_score = score;
+    return mgr;
+}
+
+int peo_audio_wanted_music_play(uint8_t tier, int init_score) {
+    if (tier < PEO_WANTED_MUSIC_SEARCH || tier > PEO_WANTED_MUSIC_STAR5) return 0;
+    void *score = NULL;
+    void *mgr = read_music_mgr_idle_wanted(&score);
+    if (!mgr || !score) return 0;
+
+    static const uint32_t k_search[] = { OFF_WANTED_SCORE_SEARCH, OFF_WANTED_SCORE_STAR1 };
+    static const uint32_t k_star1[]  = { OFF_WANTED_SCORE_STAR1, OFF_WANTED_SCORE_STAR2 };
+    static const uint32_t k_star2[]  = { OFF_WANTED_SCORE_STAR2, OFF_WANTED_SCORE_STAR1 };
+    static const uint32_t k_star3[]  = { OFF_WANTED_SCORE_STAR3, OFF_WANTED_SCORE_STAR2, OFF_WANTED_SCORE_STAR1 };
+    static const uint32_t k_star4[]  = { OFF_WANTED_SCORE_STAR4, OFF_WANTED_SCORE_STAR3,
+                                         OFF_WANTED_SCORE_STAR2, OFF_WANTED_SCORE_STAR1 };
+    static const uint32_t k_star5[]  = { OFF_WANTED_SCORE_STAR5, OFF_WANTED_SCORE_STAR4,
+                                         OFF_WANTED_SCORE_STAR3, OFF_WANTED_SCORE_STAR2,
+                                         OFF_WANTED_SCORE_STAR1 };
+    const uint32_t *offs = k_star1;
+    unsigned count = (unsigned)(sizeof(k_star1) / sizeof(k_star1[0]));
+    switch (tier) {
+        case PEO_WANTED_MUSIC_SEARCH: offs = k_search; count = (unsigned)(sizeof(k_search) / sizeof(k_search[0])); break;
+        case PEO_WANTED_MUSIC_STAR1:  offs = k_star1;  count = (unsigned)(sizeof(k_star1)  / sizeof(k_star1[0]));  break;
+        case PEO_WANTED_MUSIC_STAR2:  offs = k_star2;  count = (unsigned)(sizeof(k_star2)  / sizeof(k_star2[0]));  break;
+        case PEO_WANTED_MUSIC_STAR3:  offs = k_star3;  count = (unsigned)(sizeof(k_star3)  / sizeof(k_star3[0]));  break;
+        case PEO_WANTED_MUSIC_STAR4:  offs = k_star4;  count = (unsigned)(sizeof(k_star4)  / sizeof(k_star4[0]));  break;
+        case PEO_WANTED_MUSIC_STAR5:  offs = k_star5;  count = (unsigned)(sizeof(k_star5)  / sizeof(k_star5[0]));  break;
+        default: return 0;
+    }
+
+    uint32_t state_ref = 0xFFFFFFFFU;
+    for (unsigned i = 0; i < count; ++i) {
+        state_ref = resolve_wanted_score_ref(score, offs[i]);
+        if (state_ref + 2U >= 3U) break;
+    }
+    if (state_ref + 2U < 3U) return 0;
+
+    if (init_score || score != g_last_wanted_score) {
+        uint32_t start_ref = resolve_wanted_score_ref(score, OFF_WANTED_SCORE_START);
+        if (start_ref + 2U >= 3U) (void)trigger_music_evt_ref(mgr, start_ref);
+    }
+    if (!trigger_music_evt_ref(mgr, state_ref)) return 0;
+    g_last_wanted_score = score;
+    return 1;
+}
+
+int peo_audio_wanted_music_stop(void) {
+    void *score = NULL;
+    void *mgr = read_music_mgr_idle_wanted(&score);
+    void *target_score = score ? score : g_last_wanted_score;
+    g_last_wanted_score = NULL;
+    if (!mgr || !peo_ptr_ok(target_score)) return 0;
+    uint32_t stop_ref = resolve_wanted_score_ref(target_score, OFF_WANTED_SCORE_STOP);
+    if (stop_ref + 2U < 3U) return 0;
+    return trigger_music_evt_ref(mgr, stop_ref);
 }
 
 /* ==================== 游戏原版语音引擎封装 ==================== */
@@ -3444,4 +3686,513 @@ void peo_ped_set_vulnerable_to_execution(PeoEntityRef ped, int enable) {
     /* 经 PS5 0x0706A6F8 反汇编实测 3 槽：ped[2], enable */
     uint64_t args[3] = { ped.lo, ped.hi, enable ? 1ULL : 0ULL };
     peo_nat_void(NAT_PED__SET_ENTITY_VULNERABLE_TO_EXECUTION, args, 3);
+}
+
+/* ==================== 真实警员接管、NPC 血量、绝对零通缉、高空切镜与追逐增强 ==================== */
+
+void peo_takeover_set_switch_guard(int active) {
+    g_takeover_switch_guard = active ? 1U : 0U;
+}
+
+void peo_player_switch_start(PeoEntityRef from_ped, PeoEntityRef to_ped, uint32_t flags) {
+    if (!peo_ref_valid(from_ped) || !peo_ref_valid(to_ped)) return;
+    _Alignas(16) struct {
+        PeoEntityRef from_ped;
+        PeoEntityRef to_ped;
+        uint32_t flags;
+        uint32_t pad;
+    } req = { from_ped, to_ped, flags, 0U };
+    uint64_t args[1] = { (uint64_t)(uintptr_t)&req };
+    peo_nat_void(PS5_RVA_NAT_START_PLAYER_SWITCH, args, 1);
+}
+
+void peo_player_switch_stop(void) {
+    peo_nat_void(PS5_RVA_NAT_STOP_PLAYER_SWITCH, NULL, 0);
+}
+
+int peo_player_switch_in_progress(void) {
+    return peo_nat_bool(NAT_STREAMING_IS_PLAYER_SWITCH_IN_PROGRESS, NULL, 0);
+}
+
+int peo_player_switch_state(void) {
+    return peo_nat_i32(PS5_RVA_NAT_GET_PLAYER_SWITCH_STATE, NULL, 0);
+}
+
+PeoVec3 peo_blip_get_coords(int32_t blip) {
+    if (blip <= 0) return (PeoVec3){0.0f, 0.0f, 0.0f};
+    uint64_t args[1] = { (uint64_t)(uint32_t)blip };
+    return peo_nat_vec3(PS5_RVA_NAT_GET_BLIP_COORDS, args, 1);
+}
+
+int peo_find_safehouse_pos(PeoVec3 ref_pos, PeoVec3 *out_pos) {
+    if (!out_pos) return 0;
+    int32_t cands[16];
+    int cand_count = 0;
+
+    native_lock_take();
+    const uint8_t *pool = *(const uint8_t *const volatile *)(uintptr_t)PS5_VA(PS5_RVA_BLIP_POOL);
+    if (peo_ptr_ok(pool)) {
+        const uint8_t *data = *(const uint8_t *const *)(pool + 0x00U);
+        uint32_t stride = *(const uint32_t *)(pool + 0x08U);
+        uint32_t count = *(const uint32_t *)(pool + 0x0CU);
+        const uint32_t *flags = *(const uint32_t *const *)(pool + 0x20U);
+        uint32_t mask = *(const uint32_t *)(pool + 0x28U);
+        if (stride >= 0x150U && stride <= 0x1000U && count > 0U && count <= 4096U &&
+            peo_ptr_ok(data) && peo_ptr_ok(flags)) {
+            for (uint32_t i = 0; i < count && cand_count < 16; ++i) {
+                uint32_t fl = flags[i];
+                if ((fl & mask) != mask) continue;
+                const uint8_t *obj = data + (size_t)i * stride;
+                if (obj[0x14AU] != 0U) continue;
+                uint32_t scnt = *(const uint32_t *)(obj + 0x44U);
+                const uint32_t *sarr = *(const uint32_t *const *)(obj + 0x48U);
+                if (scnt == 0U || scnt > 32U || !peo_ptr_ok(sarr)) continue;
+                int matched = 0;
+                for (uint32_t s = 0; s < scnt; ++s) {
+                    if (sarr[s] == PEO_BLIP_STYLE_SAFEHOUSE) {
+                        matched = 1;
+                        break;
+                    }
+                }
+                if (matched) {
+                    cands[cand_count++] = (int32_t)((i << 8) | ((fl >> 24) & 0x7FU));
+                }
+            }
+        }
+    }
+    native_lock_drop();
+
+    int found = 0;
+    float best_d2 = 1e30f;
+    PeoVec3 best_pos = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < cand_count; ++i) {
+        int32_t h = cands[i];
+        if (!peo_blip_exists(h)) continue;
+        PeoVec3 pos = peo_blip_get_coords(h);
+        if (!__builtin_isfinite(pos.x) || !__builtin_isfinite(pos.y) || !__builtin_isfinite(pos.z)) continue;
+        if (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f) continue;
+        float d2 = peo_dist_sq(pos, ref_pos);
+        if (!found || d2 < best_d2) {
+            found = 1;
+            best_d2 = d2;
+            best_pos = pos;
+        }
+    }
+    if (!found) return 0;
+    *out_pos = best_pos;
+    return 1;
+}
+
+static int agency_matches_cop_badge(int agency, uint8_t badge) {
+    if (badge >= 15U) return 0;
+    if (agency == 0) return badge <= 2U;
+    if (agency == 1) return badge >= 3U && badge <= 5U;
+    if (agency == 2) return badge >= 6U && badge <= 8U;
+    return 0;
+}
+
+int peo_find_real_officer_in_pool(const PeoFrameCtx *ctx, PeoVec3 anchor,
+                                  PeoEntityRef orig_ref, PeoEntityRef dead_ref,
+                                  uint32_t dead_slot, int prefer_agency,
+                                  PeoEntityRef *out_ref, uint32_t *out_slot, PeoVec3 *out_pos) {
+    if (!ctx || !out_ref || !out_slot || !out_pos) return 0;
+    struct {
+        PeoEntityRef ref;
+        uint32_t slot;
+        uint8_t is_buddy;
+    } cands[64];
+    int cand_count = 0;
+
+    native_lock_take();
+    EntityPool pool;
+    if (read_ped_pool(&pool)) {
+        for (uint32_t i = 0; i < pool.count && cand_count < 64; ++i) {
+            void *ped = ped_at(&pool, i);
+            if (!ped || ped == ctx->player_ptr) continue;
+            uint32_t slot = peo_entity_slot(ped);
+            if (!slot || (dead_slot && slot == dead_slot)) continue;
+            if (peo_is_cop_in_arrest_session(slot) || peo_is_virtual_anchor_slot(slot)) continue;
+            void *law = peo_get_law_comp(slot);
+            if (!law || !(*(const uint32_t *)((const uint8_t *)law + OFF_LAWCOMP_FLAGS) & 1U)) continue;
+            PeoEntityRef ref;
+            if (!peo_build_entity_ref(ped, &ref) || peo_resolve_entity_ref(&ref) != ped) continue;
+            cands[cand_count].ref = ref;
+            cands[cand_count].slot = slot;
+            cands[cand_count].is_buddy = (uint8_t)(peo_ref_valid(ctx->duty_buddy) &&
+                                                   peo_ref_equal(ref, ctx->duty_buddy));
+            cand_count++;
+        }
+    }
+    native_lock_drop();
+
+    int found = 0;
+    float best_score = -1e30f;
+    PeoEntityRef best_ref = {0};
+    uint32_t best_slot = 0U;
+    PeoVec3 best_pos = {0.0f, 0.0f, 0.0f};
+
+    for (int i = 0; i < cand_count; ++i) {
+        PeoEntityRef ref = cands[i].ref;
+        uint32_t slot = cands[i].slot;
+        if (!peo_ent_exists(ref)) continue;
+        if (peo_ref_equal(ref, ctx->player_ref) || peo_ref_equal(ref, ctx->partner_ref)) continue;
+        if (peo_ref_valid(orig_ref) && peo_ref_equal(ref, orig_ref)) continue;
+        if (peo_ref_valid(dead_ref) && peo_ref_equal(ref, dead_ref)) continue;
+        if (peo_ent_is_dead(ref) || peo_ped_is_fatally_injured(ref) ||
+            peo_ped_is_cuffed(ref) || peo_ped_is_being_arrested(ref) ||
+            !peo_ped_is_human(ref)) continue;
+
+        PeoVec3 pos = peo_ent_coords(ref);
+        if (!__builtin_isfinite(pos.x) || !__builtin_isfinite(pos.y) || !__builtin_isfinite(pos.z)) continue;
+        float score = -peo_dist(pos, anchor) * 1.2f;
+        if (cands[i].is_buddy) score += 900.0f;
+        if (peo_ped_is_in_any_vehicle(ref)) {
+            PeoEntityRef car = peo_ped_get_vehicle(ref);
+            if (peo_ref_valid(car) && peo_ref_equal(peo_veh_ped_in_seat(car, -1), ref))
+                score += 600.0f;
+            else
+                score += 250.0f;
+        }
+        void *c4a = peo_get_c4a(slot);
+        if (c4a && peo_c4a_get_incident_id(c4a) != PEO_INCIDENT_NONE) score += 420.0f;
+        uint64_t model = peo_ent_model(ref);
+        if (model && agency_matches_cop_badge(prefer_agency, bodycam_badge_index(model))) score += 180.0f;
+
+        if (!found || score > best_score) {
+            found = 1;
+            best_score = score;
+            best_ref = ref;
+            best_slot = slot;
+            best_pos = pos;
+        }
+    }
+    if (!found) return 0;
+    *out_ref = best_ref;
+    *out_slot = best_slot;
+    *out_pos = best_pos;
+    return 1;
+}
+
+int peo_player_change_ped(PeoEntityRef ped, int keep_scripted_tasks) {
+    if (!peo_ref_valid(ped)) return 0;
+    /* 经 eboot.bin 0x06C7C7A0 反汇编实测 6 槽：playerIndex(0), ped[2], keepTasks, clearTasks=0, unk=0 */
+    uint64_t args[6] = { 0ULL, ped.lo, ped.hi, keep_scripted_tasks ? 1ULL : 0ULL, 0ULL, 0ULL };
+    return peo_nat_bool(PS5_RVA_NAT_CHANGE_PLAYER_PED, args, 6);
+}
+
+int peo_player_is_dead(void) {
+    uint64_t args[1] = { 0ULL };
+    return peo_nat_bool(PS5_RVA_NAT_IS_PLAYER_DEAD, args, 1);
+}
+
+void peo_ped_clear_walk_style(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    peo_nat_void(PS5_RVA_NAT_CLEAR_PED_WALK_STYLE, args, 2);
+}
+
+uint32_t peo_ped_get_personality(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return 0U;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    return peo_nat_u32(PS5_RVA_NAT_GET_PED_PERSONALITY, args, 2);
+}
+
+void peo_ped_set_personality(PeoEntityRef ped, uint32_t hash) {
+    if (!peo_ref_valid(ped) || !hash) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)hash };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_PERSONALITY, args, 3);
+}
+
+int peo_ped_get_config_flag(PeoEntityRef ped, int flag) {
+    if (!peo_ref_valid(ped)) return 0;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)(uint32_t)flag };
+    return peo_nat_bool(PS5_RVA_NAT_GET_PED_CONFIG_FLAG, args, 3);
+}
+
+uint32_t peo_ped_get_brawling_style(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return 0U;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    return peo_nat_u32(PS5_RVA_NAT_GET_PED_BRAWLING_STYLE, args, 2);
+}
+
+void peo_ped_set_brawling_style(PeoEntityRef ped, uint32_t hash) {
+    if (!peo_ref_valid(ped) || !hash) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)hash };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_BRAWLING_STYLE, args, 3);
+}
+
+uint32_t peo_ped_get_interact_personality(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return 0U;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    return peo_nat_u32(PS5_RVA_NAT_GET_PED_INTERACT_PERS, args, 2);
+}
+
+void peo_ped_set_interact_personality(PeoEntityRef ped, uint32_t hash) {
+    if (!peo_ref_valid(ped) || !hash) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)hash };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_INTERACT_PERS, args, 3);
+}
+
+int peo_ent_get_health(PeoEntityRef ent) {
+    if (!peo_ref_valid(ent)) return 0;
+    uint64_t args[2] = { ent.lo, ent.hi };
+    return peo_nat_i32(PS5_RVA_NAT_GET_ENTITY_HEALTH, args, 2);
+}
+
+void peo_ent_set_health(PeoEntityRef ent, int hp) {
+    if (!peo_ref_valid(ent)) return;
+    if (hp < 0) hp = 0;
+    /* 经 eboot.bin 0x06B5E690 反汇编实测 7 槽：ent[2], hp, attacker[2]=0, p3=0, p4=0 */
+    uint64_t args[7] = { ent.lo, ent.hi, (uint64_t)(uint32_t)hp, 0ULL, 0ULL, 0ULL, 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_ENTITY_HEALTH, args, 7);
+}
+
+void peo_ent_set_max_health(PeoEntityRef ent, int max_hp) {
+    if (!peo_ref_valid(ent) || max_hp <= 0) return;
+    uint64_t args[3] = { ent.lo, ent.hi, (uint64_t)(uint32_t)max_hp };
+    peo_nat_void(PS5_RVA_NAT_SET_ENTITY_MAX_HEALTH, args, 3);
+}
+
+int peo_ped_get_max_health(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return 0;
+    uint64_t args[2] = { ped.lo, ped.hi };
+    return peo_nat_i32(PS5_RVA_NAT_GET_PED_MAX_HEALTH, args, 2);
+}
+
+void peo_ped_set_max_health(PeoEntityRef ped, int max_hp) {
+    if (!peo_ref_valid(ped) || max_hp <= 0) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)(uint32_t)max_hp };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_MAX_HEALTH, args, 3);
+}
+
+void peo_player_set_health_recharge_mult(float mult) {
+    uint64_t args[2] = { 0ULL, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_SET_PLAYER_HP_RECHARGE, args, 2);
+}
+
+void peo_ped_set_health_recharge_mult(PeoEntityRef ped, float mult) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_HP_RECHARGE, args, 3);
+}
+
+void peo_player_set_ai_defense_mult(float mult) {
+    uint64_t args[2] = { 0ULL, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_SET_AI_PLAYER_DEFENSE, args, 2);
+}
+
+void peo_player_set_defense_type_mult(int type, float mult) {
+    if (type < 0 || type > 0x12) return;
+    uint64_t args[3] = { 0ULL, (uint64_t)(uint32_t)type, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_SET_PLAYER_DEF_TYPE, args, 3);
+}
+
+void peo_ped_set_to_player_weapon_dmg_mult(PeoEntityRef ped, float mult) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_SET_PED_TO_PLY_WEP_DMG, args, 3);
+}
+
+void peo_player_set_police_ignore(PeoEntityRef ped, int ignore) {
+    if (!peo_ref_valid(ped)) return;
+    /* 经 eboot.bin 0x06BBA9D0 反汇编实测 3 槽：ped[2], bool ignore */
+    uint64_t args[3] = { ped.lo, ped.hi, ignore ? 1ULL : 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_POLICE_IGNORE_PLY, args, 3);
+}
+
+void peo_player_set_max_wanted(int max_stars) {
+    if (max_stars < 0) max_stars = 0;
+    if (max_stars > 6) max_stars = 6;
+    uint64_t args[1] = { (uint64_t)(uint32_t)max_stars };
+    peo_nat_void(PS5_RVA_NAT_SET_MAX_WANTED_LEVEL, args, 1);
+}
+
+void peo_player_suppress_crime_this_frame(PeoEntityRef ped) {
+    if (!peo_ref_valid(ped)) return;
+    /* 经 eboot.bin 0x06BBE1F0 反汇编实测 6 槽：ped[2], crimeType(0), max<=8(8), min<=max(0), extra(0) */
+    uint64_t args[6] = { ped.lo, ped.hi, 0ULL, 8ULL, 0ULL, 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SUPPRESS_CRIME_FRAME, args, 6);
+}
+
+void peo_veh_set_influences_wanted(PeoEntityRef veh, int influences) {
+    if (!peo_ref_valid(veh)) return;
+    uint64_t args[3] = { veh.lo, veh.hi, influences ? 1ULL : 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_VEH_INFL_WANTED, args, 3);
+}
+
+PeoVec3 peo_cam_gameplay_coord(void) {
+    return peo_nat_vec3(NAT_CAM_GET_GAMEPLAY_CAM_COORD, NULL, 0);
+}
+
+PeoVec3 peo_cam_gameplay_rot(void) {
+    uint64_t order = 2ULL;
+    return peo_nat_vec3(NAT_CAM_GET_GAMEPLAY_CAM_ROT, &order, 1);
+}
+
+float peo_cam_gameplay_fov(void) {
+    float fov = peo_nat_f32(PS5_RVA_NAT_CAM_GET_GAMEPLAY_FOV, NULL, 0);
+    return (fov >= 15.f && fov <= 130.f) ? fov : 55.f;
+}
+
+int peo_cam_exists(int cam) {
+    if (cam < 0) return 0;
+    uint64_t args[1] = { (uint64_t)(uint32_t)cam };
+    return peo_nat_bool(NAT_CAM_DOES_CAM_EXIST, args, 1);
+}
+
+int peo_cam_create(PeoVec3 pos, PeoVec3 rot, float fov) {
+    uint64_t cargs[2] = { (uint64_t)peo_joaat("DEFAULT_SCRIPTED_CAMERA"), 0ULL };
+    int id = peo_nat_i32(NAT_CAM_CREATE_CAMERA, cargs, 2);
+    if (!peo_cam_exists(id)) return -1;
+    peo_cam_set_coord(id, pos);
+    peo_cam_set_rot(id, rot);
+    peo_cam_set_fov(id, fov);
+    return id;
+}
+
+void peo_cam_set_coord(int cam, PeoVec3 pos) {
+    if (cam < 0) return;
+    uint64_t args[4] = { (uint64_t)(uint32_t)cam, peo_pack_xy(pos.x, pos.y), peo_pack_z(pos.z), 0ULL };
+    peo_nat_void(NAT_CAM_SET_CAM_COORD, args, 4);
+}
+
+void peo_cam_set_rot(int cam, PeoVec3 rot) {
+    if (cam < 0) return;
+    uint64_t args[5] = { (uint64_t)(uint32_t)cam, peo_pack_xy(rot.x, rot.y), peo_pack_z(rot.z), 2ULL, 0ULL };
+    peo_nat_void(NAT_CAM_SET_CAM_ROT, args, 5);
+}
+
+void peo_cam_set_fov(int cam, float fov) {
+    if (cam < 0) return;
+    uint64_t args[2] = { (uint64_t)(uint32_t)cam, (uint64_t)peo_f2u(fov) };
+    peo_nat_void(NAT_CAM_SET_CAM_FOV, args, 2);
+}
+
+void peo_cam_point_at_coord(int cam, PeoVec3 target) {
+    if (cam < 0) return;
+    uint64_t args[3] = { (uint64_t)(uint32_t)cam, peo_pack_xy(target.x, target.y), peo_pack_z(target.z) };
+    peo_nat_void(PS5_RVA_NAT_CAM_POINT_AT_COORD, args, 3);
+}
+
+void peo_cam_point_at_entity(int cam, PeoEntityRef target, PeoVec3 offset) {
+    if (cam < 0 || !peo_ref_valid(target)) return;
+    uint64_t args[6] = {
+        (uint64_t)(uint32_t)cam, target.lo, target.hi,
+        peo_pack_xy(offset.x, offset.y), peo_pack_z(offset.z), 1ULL
+    };
+    peo_nat_void(PS5_RVA_NAT_CAM_POINT_AT_ENTITY, args, 6);
+}
+
+void peo_cam_set_active(int cam, int active) {
+    if (cam < 0) return;
+    uint64_t args[2] = { (uint64_t)(uint32_t)cam, active ? 1ULL : 0ULL };
+    peo_nat_void(NAT_CAM_SET_CAM_ACTIVE, args, 2);
+}
+
+void peo_cam_set_active_with_interp(int cam_to, int cam_from, int duration_ms, int ease_loc, int ease_rot) {
+    if (cam_to < 0 || cam_from < 0) return;
+    if (duration_ms < 1) duration_ms = 1;
+    uint64_t args[5] = {
+        (uint64_t)(uint32_t)cam_to, (uint64_t)(uint32_t)cam_from,
+        (uint64_t)(uint32_t)duration_ms, (uint64_t)(uint32_t)ease_loc, (uint64_t)(uint32_t)ease_rot
+    };
+    peo_nat_void(PS5_RVA_NAT_CAM_SET_ACTIVE_INTERP, args, 5);
+}
+
+int peo_cam_is_interpolating(int cam) {
+    if (cam < 0) return 0;
+    uint64_t args[1] = { (uint64_t)(uint32_t)cam };
+    return peo_nat_bool(PS5_RVA_NAT_CAM_IS_INTERPOLATING, args, 1);
+}
+
+void peo_cam_render_script(int render, int ease, int ease_ms) {
+    uint64_t args[6] = { render ? 1ULL : 0ULL, ease ? 1ULL : 0ULL, (uint64_t)(uint32_t)ease_ms, 1ULL, 0ULL, 0ULL };
+    peo_nat_void(NAT_CAM_RENDER_SCRIPT_CAMS, args, 6);
+}
+
+void peo_cam_stop_catch_up(float dist, int blend_type) {
+    uint64_t args[4] = { 0ULL, (uint64_t)peo_f2u(dist), (uint64_t)(uint32_t)blend_type, 0ULL };
+    peo_nat_void(PS5_RVA_NAT_CAM_STOP_CATCH_UP, args, 4);
+}
+
+void peo_cam_destroy(int cam) {
+    if (!peo_cam_exists(cam)) return;
+    uint64_t args[2] = { (uint64_t)(uint32_t)cam, 0ULL };
+    peo_nat_void(NAT_CAM_SET_CAM_ACTIVE, args, 2);
+    peo_nat_void(NAT_CAM_DESTROY_CAM, args, 2);
+}
+
+void peo_streaming_set_focus_pos(PeoVec3 pos, PeoVec3 vel) {
+    uint64_t args[4] = {
+        peo_pack_xy(pos.x, pos.y), peo_pack_z(pos.z),
+        peo_pack_xy(vel.x, vel.y), peo_pack_z(vel.z)
+    };
+    peo_nat_void(PS5_RVA_NAT_SET_FOCUS_POS_VEL, args, 4);
+}
+
+void peo_streaming_set_focus_entity(PeoEntityRef ent) {
+    if (!peo_ref_valid(ent)) return;
+    uint64_t args[2] = { ent.lo, ent.hi };
+    peo_nat_void(PS5_RVA_NAT_SET_FOCUS_ENTITY, args, 2);
+}
+
+void peo_task_set_chase_behavior(PeoEntityRef ped, int flag, int enable) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[4] = { ped.lo, ped.hi, (uint64_t)(uint32_t)flag, enable ? 1ULL : 0ULL };
+    peo_nat_void(PS5_RVA_NAT_SET_CHASE_BEHAVIOR, args, 4);
+}
+
+void peo_task_set_chase_ideal_dist(PeoEntityRef ped, float dist) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)peo_f2u(dist) };
+    peo_nat_void(PS5_RVA_NAT_SET_CHASE_IDEAL_DIST, args, 3);
+}
+
+void peo_task_set_drive_cruise_speed(PeoEntityRef ped, float speed) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)peo_f2u(speed) };
+    peo_nat_void(PS5_RVA_NAT_SET_DRIVE_CRUISE_SPD, args, 3);
+}
+
+void peo_task_set_drive_style(PeoEntityRef ped, uint32_t style) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[3] = { ped.lo, ped.hi, (uint64_t)style };
+    peo_nat_void(PS5_RVA_NAT_SET_DRIVE_STYLE, args, 3);
+}
+
+void peo_task_flee_coord(PeoEntityRef ped, PeoVec3 from_pos, int flee_type, int time_ms) {
+    if (!peo_ref_valid(ped)) return;
+    uint64_t args[6] = {
+        ped.lo, ped.hi,
+        peo_pack_xy(from_pos.x, from_pos.y), peo_pack_z(from_pos.z),
+        (uint64_t)(int64_t)flee_type, (uint64_t)(int64_t)time_ms
+    };
+    task_dispatch(ped, (PeoEntityRef){0}, __func__, PS5_RVA_NAT_TASK_FLEE_COORD, args, 6, 0);
+}
+
+void peo_task_flee_ped(PeoEntityRef ped, PeoEntityRef threat, int flee_type, int time_ms) {
+    if (!peo_ref_valid(ped) || !peo_ref_valid(threat)) return;
+    uint64_t args[6] = {
+        ped.lo, ped.hi, threat.lo, threat.hi,
+        (uint64_t)(int64_t)flee_type, (uint64_t)(int64_t)time_ms
+    };
+    task_dispatch(ped, threat, __func__, PS5_RVA_NAT_TASK_FLEE_PED, args, 6, 0);
+}
+
+void peo_veh_modify_top_speed(PeoEntityRef veh, float pct) {
+    if (!peo_ref_valid(veh)) return;
+    uint64_t args[3] = { veh.lo, veh.hi, (uint64_t)peo_f2u(pct) };
+    peo_nat_void(PS5_RVA_NAT_VEH_MOD_TOP_SPEED, args, 3);
+}
+
+void peo_veh_set_cheat_power(PeoEntityRef veh, float mult) {
+    if (!peo_ref_valid(veh)) return;
+    uint64_t args[3] = { veh.lo, veh.hi, (uint64_t)peo_f2u(mult) };
+    peo_nat_void(PS5_RVA_NAT_VEH_CHEAT_POWER, args, 3);
+}
+
+float peo_veh_get_engine_health(PeoEntityRef veh) {
+    if (!peo_ref_valid(veh)) return 1000.f;
+    uint64_t args[2] = { veh.lo, veh.hi };
+    return peo_nat_f32(PS5_RVA_NAT_VEH_GET_ENGINE_HP, args, 2);
 }

@@ -421,6 +421,9 @@ void pursuit_roadblock_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
         else g_rb.sample_count = 0;
         return;
     }
+    if (ctx->duty_handoff && peo_ref_valid(g_rb.owner)) {
+        g_rb.owner = ctx->player_ref;
+    }
     if (peo_ref_valid(g_rb.owner) && !peo_ref_equal(g_rb.owner, ctx->player_ref)) {
         rb_drain(ctx);
         g_rb.owner = ctx->player_ref;

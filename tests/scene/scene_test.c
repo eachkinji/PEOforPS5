@@ -759,7 +759,7 @@ static void autonomous_outcomes(void) {
     t.combat=1;
     assert(tick(250)==1 && tick(8500)==1);
     t.combat=0;
-    assert(tick(250)==1 && tick(7500)==1 && tick(500)==2 && !callout_scene_live());
+    assert(tick(250)==1 && tick(1500)==1 && tick(600)==2 && !callout_scene_live());
     assert(!PED(1).is_cuffed && !PED(2).is_dead && tick(250)==2);
     callout_scene_reset(&frame);
     assert(t.released==4);
@@ -826,7 +826,9 @@ static void traffic_events(void) {
     assert(tick(250)==-1 && !t.flee && t.resume==1);
     callout_scene_reset(&frame);
     setup(); add(CAR,0,site); t.passenger[CAR]=3;
-    assert(!callout_scene_start(&frame,CO_ROBBERY,site,1) && !t.grants);
+    assert(callout_scene_start(&frame,CO_ROBBERY,site,1) && !t.grants);
+    callout_scene_reset(&frame);
+    setup(); add(CAR,0,site);
     t.passenger[CAR]=0;
     assert(callout_scene_start(&frame,CO_ROBBERY,site,1));
     assert(!tick(250) && t.grants==1 && !t.flee);

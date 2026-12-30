@@ -51,6 +51,30 @@ void peo_task_gang_run_to(PeoEntityRef ref, PeoVec3 dest) {
     (void)dest;
     ++sim.foot_runs;
 }
+void peo_task_flee_ped(PeoEntityRef ref, PeoEntityRef threat, int flee_type, int time_ms) {
+    assert(peo_ref_equal(npc, ref) && peo_ref_valid(threat) && time_ms > 0);
+    (void)flee_type;
+    ++sim.foot_runs;
+}
+void peo_task_set_drive_cruise_speed(PeoEntityRef ped, float speed) {
+    assert(peo_ref_equal(npc, ped) && speed > 0.f);
+}
+void peo_task_set_drive_style(PeoEntityRef ped, uint32_t style) {
+    assert(peo_ref_equal(npc, ped) && style != 0U);
+}
+void peo_ped_set_driver_ability(PeoEntityRef ped, float v) { (void)ped; (void)v; }
+void peo_ped_set_driver_aggr(PeoEntityRef ped, float v) { (void)ped; (void)v; }
+void peo_veh_set_cheat_power(PeoEntityRef veh, float mult) {
+    assert(peo_ref_equal(car, veh) && mult >= 1.f);
+}
+void peo_veh_modify_top_speed(PeoEntityRef veh, float pct) {
+    assert(peo_ref_equal(car, veh) && pct >= 0.f);
+}
+static float sim_engine_hp = 1000.f;
+float peo_veh_get_engine_health(PeoEntityRef veh) {
+    assert(peo_ref_equal(car, veh));
+    return sim_engine_hp;
+}
 float peo_sqrtf(float x) { return sqrtf(x); }
 static PeoEntityRef occupied_seat(void) {
     assert(!sim.wrecked && !sim.no_car);
@@ -537,16 +561,17 @@ static void test_per_star_steps(void) {
     page.cfg.pursuit_legacy_timing = 0;
     page.cfg.pursuit_max_requests = 2;
     tick(0);
-    const int steps[] = {45, 100, 120, 150};
+    const int steps[] = {35, 55, 75, 95};
     for (int level = 1; level < 5; ++level) {
-        for (int i = 1; i < steps[level - 1]; ++i) tick(1000);
+        for (int i = 1; i < steps[level - 1] - (level == 1 ? 1 : 0); ++i) tick(1000);
         assert(sim.stars == level && sim.raises == level - 1);
         if (level == 1) {
             sim.spotted = 0;
             tick(1000); tick(10000);
             sim.spotted = 1;
             tick(1000);
-            assert(!sim.raises && find_track(npc)->step_ms == 44000U);
+            /* 失联期间按 0.35x 缓慢累计（上限 1000ms），不归零不卡死 */
+            assert(!sim.raises && find_track(npc)->step_ms == 34000U);
         }
         tick(1000);
         assert(sim.stars == level + 1 && sim.raises == level && !find_track(npc)->step_ms);
@@ -643,7 +668,7 @@ static void test_recovering_and_coverage(void) {
 static void test_escape_reissue(void) {
     setup_driver(4);
     tick(250);
-    assert(sim.stars == 4 && sim.drives == 1 && !sim.flees && sim.drive_speed == 45.f);
+    assert(sim.stars == 4 && sim.drives == 1 && !sim.flees && sim.drive_speed == 55.f);
     frame.ped_count = 1;
     frame.peds[0] = (PeoPedSnap){.ref = patrol, .slot = 42U, .is_cop = 1, .pos = parked};
     frame.peds[0].pos.y += 5.f;
@@ -816,27 +841,27 @@ static void test_assisted_escape_and_unstuck(void) {
     frame.player_on_duty = 1;
     frame.player_pos = (PeoVec3){parked.x + 15.f, parked.y, parked.z};
     tick(250);
-    assert(sim.drives == 1 && sim.flees == 1 && sim.drive_speed == 40.f &&
+    assert(sim.drives == 1 && sim.flees == 1 && sim.drive_speed == 48.f &&
            peo_dist_sq(sim.flee_origin, frame.player_pos) == 0.f);
 
-    /* Pin vehicle (speed = 0, same pos) -> 1st unstuck after 2500ms */
+    /* Pin vehicle (speed = 0, same pos) -> 1st unstuck after 1800ms */
     sim.car_speed = 0.f;
     tick(250); /* starts stall timer */
-    tick(2500);
+    tick(1800);
     assert(sim.temp_actions == 1 && !sim.veh_exits);
-    tick(1250); /* unstuck finishes -> force_reissue */
+    tick(1100); /* unstuck finishes -> force_reissue */
     assert(sim.flees == 2 && sim.temp_actions == 1);
 
     /* Pin again -> 2nd unstuck */
     tick(250);
-    tick(2500);
+    tick(1800);
     assert(sim.temp_actions == 2 && !sim.veh_exits);
-    tick(1250);
+    tick(1100);
     assert(sim.flees == 3);
 
     /* Pin a 3rd time -> bail to foot; stay in car briefly to confirm bail grace prevents overwrite */
     tick(250);
-    tick(2500);
+    tick(1800);
     assert(sim.veh_exits == 1 && sim.temp_actions == 2);
     tick(500);
     assert(sim.flees == 3 && sim.drives == 3 && sim.veh_exits == 1);
@@ -849,7 +874,43 @@ static void test_assisted_escape_and_unstuck(void) {
     tick(250);
     assert(sim.foot_runs == 1);
     mod_pursuit_shutdown(&frame);
-    puts("PASS assisted escape, on-duty player fleeing, vehicle unstuck, bail grace and foot sprint");
+
+    /* 验证引擎重损低速时果断弃车逃跑 */
+    setup_driver(2);
+    page.cfg.pursuit_response_mode = PEO_RESPONSE_ASSISTED;
+    sim_engine_hp = 1000.f;
+    tick(250);
+    assert(sim.drives == 1 && !sim.veh_exits);
+    sim.car_speed = 2.0f;
+    sim_engine_hp = 120.f;
+    tick(250);
+    assert(sim.veh_exits == 1);
+    sim_engine_hp = 1000.f;
+    mod_pursuit_shutdown(&frame);
+
+    /* 验证默认模式 4 随案件持续时间自动逐步升星（含失联缓慢累计不断档） */
+    setup_driver(1);
+    page.cfg.pursuit_response_mode = PEO_RESPONSE_ASSISTED;
+    page.cfg.pursuit_step12_sec = 10;
+    page.cfg.pursuit_step23_sec = 12;
+    tick(250);
+    assert(sim.stars == 1 && sim.raises == 0);
+    for (int i = 0; i < 40; ++i) {
+        tick(250);
+        frame.peds[0].wanted_level = (uint8_t)sim.stars;
+    }
+    assert(sim.stars == 2 && sim.raises == 1);
+    /* 失联期间按 0.35x 缓慢累计，不中断不归零 */
+    sim.spotted = 0;
+    for (int i = 0; i < 20; ++i) tick(250);
+    sim.spotted = 1;
+    for (int i = 0; i < 44; ++i) {
+        tick(250);
+        frame.peds[0].wanted_level = (uint8_t)sim.stars;
+    }
+    assert(sim.stars == 3 && sim.raises == 2);
+    mod_pursuit_shutdown(&frame);
+    puts("PASS assisted escape, engine bail, time-based auto star escalation and foot sprint");
 }
 
 int main(void) {

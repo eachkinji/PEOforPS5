@@ -26,25 +26,25 @@ static void duty_radio_cases(void) {
     simulated_callout=(PeoCalloutInfo){.serial=1001,.id=CO_BANK_ALERT,.stage=2,.site=1,.noticed=1};
     assert(duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
     assert(!duty_board_held());
-    int token=radio_snapshot()[PH_DUTY_OFFER];
-    assert(token && strstr(duty_radio_line(0,1),"Bank alarm"));
+    /* 免接单直派：现场大案立即可被调度直接激活，不再等待手动接单确认 */
+    int token=radio_snapshot()[PH_DUTY_EVENT_ACTIVE];
+    assert(token && !v[PH_DUTY_OFFER] && simulated_callout.accepted &&
+           strstr(duty_radio_line(0,1),"Assigned"));
     int n=duty_radio_count();
     radio_snapshot();
-    assert(n==duty_radio_count() && !mod_duty_command(&frame,PH_DUTY_DECLINE,token+1));
+    assert(n==duty_radio_count() && !mod_duty_command(&frame,PH_DUTY_LEAVE,token+1));
     assert(!duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
     assert(!duty_radio_command(&frame,v,DUTY_RADIO_BUSY));
-    assert(mod_duty_command(&frame,PH_DUTY_DECLINE,token));
+    assert(mod_duty_command(&frame,PH_DUTY_LEAVE,token));
     radio_snapshot();
-    assert(strstr(duty_radio_line(0,1),"declined"));
+    assert(strstr(duty_radio_line(0,1),"Interrupted"));
     assert(simulated_callout.serial==1001 && !simulated_callout.accepted);
     assert(!duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
     simulated_callout=(PeoCalloutInfo){.serial=1002,.id=CO_ACCIDENT,.stage=2,.site=1,.noticed=1};
     assert(duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
-    int next=radio_snapshot()[PH_DUTY_OFFER];
-    assert(next && next!=token && !mod_duty_command(&frame,PH_DUTY_ACCEPT,token));
-    assert(mod_duty_command(&frame,PH_DUTY_ACCEPT,next));
-    radio_snapshot();
-    assert(v[PH_DUTY_EVENT_ACTIVE]==next && strstr(duty_radio_line(0,1),"Assigned"));
+    int next=radio_snapshot()[PH_DUTY_EVENT_ACTIVE];
+    assert(next && next!=token && simulated_callout.accepted &&
+           strstr(duty_radio_line(0,1),"Assigned"));
     assert(!duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
     assert(duty_radio_command(&frame,v,DUTY_RADIO_COPY) && strstr(duty_radio_line(0,0),"10-4"));
     duty_radio_support(DUTY_BACKUP_CHASE,1);
@@ -71,19 +71,24 @@ static void duty_radio_cases(void) {
     radio_snapshot();
     assert(!duty_radio_count() && !duty_board_held());
 
-    PeoPedSnap *suspect = report_case(3);
+    /* 先上岗并切至 10-6 忙碌态，再报案绑定以验证解除忙碌后由调度免接单直派真实案件 */
+    reset();
+    peo_law_frame_begin(&frame);
     duty_start();
     radio_snapshot();
     assert(duty_radio_command(&frame,v,DUTY_RADIO_BUSY));
+    PeoPedSnap *suspect = entities[2].p;
+    assert(peo_law_submit(&frame, suspect->ref, suspect->pos, PEO_CRIME_ASSAULT_ARMED, 3, 1) == PEO_LAW_DISPATCH_REQUESTED);
+    wanted(2, 3, 702);
+    peo_law_frame_begin(&frame);
     frame.now_ms+=25000;
+    peo_law_frame_begin(&frame);
     radio_snapshot();
-    assert(v[PH_DUTY_COUNT] && !v[PH_DUTY_OFFER]);
+    assert(v[PH_DUTY_COUNT] && !v[PH_DUTY_SELECTED] && !v[PH_DUTY_OFFER]);
     assert(duty_radio_command(&frame,v,DUTY_RADIO_REQUEST));
-    token=radio_snapshot()[PH_DUTY_OFFER];
-    assert(token && !simulated_callout.id && token==v[PH_DUTY_AT(0,DUTY_TOKEN)]);
-    assert(mod_duty_command(&frame,PH_DUTY_ACCEPT,token));
-    radio_snapshot();
-    assert(v[PH_DUTY_SELECTED]==token && reports==1 && dispatches[2]==1);
+    token=radio_snapshot()[PH_DUTY_SELECTED];
+    assert(token && !simulated_callout.id && token==v[PH_DUTY_AT(0,DUTY_TOKEN)] &&
+           reports==1 && dispatches[2]==1);
     PeoDutyCase confirmed;
     assert(peo_law_duty_case(suspect,&confirmed));
     assert(mod_duty_radio_subject(suspect,&confirmed));

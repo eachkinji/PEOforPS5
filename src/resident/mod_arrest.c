@@ -5,6 +5,7 @@
  * 当次参数与短期许可；扫描不全、状态不明或恰逢更新时，保留游戏原行为。
  */
 #include "mod_arrest.h"
+#include "arrest_scene.h"
 #include "law_events.h"
 #include "mod_police_ai.h"
 #include "police_assignment.h"
@@ -92,6 +93,7 @@ typedef struct ArrestSession {
     int suspect_seat;
     uint32_t stage_enter_ms, last_cmd_ms, last_seen_ms;
     PeoVec3 departure;
+    uint8_t scene_active, scene_tried;
 } ArrestSession;
 
 typedef struct RetryDelay {
@@ -467,6 +469,7 @@ static void release_patrol(ArrestSession *s, const PeoFrameCtx *ctx) {
 
 static void finish_session(ArrestSession *s, const PeoFrameCtx *ctx, const char *reason) {
     if (!s->active) return;
+    arrest_scene_cancel(s->suspect_ref);
     release_vehicle_controls(s);
     release_patrol(s, ctx);
     int release = 0;
@@ -1298,7 +1301,7 @@ static int align_contact(ArrestSession *s, const PeoConfig *cfg, uint32_t now) {
 }
 
 static void step_contact(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConfig *cfg,
-                         float distance, int cuffed, int gap) {
+                         float distance, int cuffed, int gap, int wake_only) {
     PeoEntityRef sus = s->suspect_ref, cop = s->cop_ref;
     uint32_t now = ctx->now_ms;
     uint32_t handle = bound_officer(s->suspect_slot);
@@ -1306,6 +1309,27 @@ static void step_contact(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConf
     if (handle != NO_ARREST_OFFICER && !linked) {
         finish_session(s, ctx, "other_arresting_officer");
         return;
+    }
+    if (s->scene_active) {
+        ArrestSceneState sc = arrest_scene_state(sus);
+        if (sc == ARREST_SCENE_ACTIVE) {
+            if (arrest_scene_cuffs_applied(sus)) s->owned_cuffs = 1;
+            if (now - s->stage_enter_ms >= cfg->arrest_timeout_ms + 14000U) {
+                arrest_scene_cancel(sus);
+                s->scene_active = 0;
+                abandon_session(s, ctx, "scene_timeout");
+            }
+            return;
+        }
+        int applied = arrest_scene_cuffs_applied(sus);
+        arrest_scene_consume(sus);
+        s->scene_active = 0;
+        if (sc == ARREST_SCENE_DONE && (applied || cuffed)) {
+            s->owned_cuffs = 1;
+            s->standing_seen = 1;
+            if (!s->cuff_attempts) s->cuff_attempts = 1;
+            s->cuff_ms = now;
+        }
     }
     int native = peo_ped_is_arresting_any(cop) || peo_ped_is_being_arrested(sus);
     if ((native || linked) && !cfg->arrest_native_escort && !s->owned_cuffs) {
@@ -1439,6 +1463,21 @@ static void step_contact(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConf
     /* 对游戏已经接手的拘捕、正在进行的配对和普通摔倒只观察。 */
     if (recovering && !mobile && officer_ready && !native && !linked && !s->owned_cuffs &&
         !peo_ped_is_in_melee(sus)) {
+        if (!wake_only && !s->scene_tried && cfg->arrest_anim_cap_ms &&
+            s->getup_attempts >= 1 && now - s->recovery_ms >= 1500U &&
+            distance <= 2.2f && sus_speed <= 0.45f &&
+            !peo_ped_is_getting_up(sus) && !peo_ref_valid(peo_ped_grappler(sus)) &&
+            !peo_ref_valid(peo_ped_grappler(cop))) {
+            s->scene_tried = 1;
+            if (arrest_scene_start(cop, sus, 0, 1, now)) {
+                s->scene_active = 1;
+                s->stage = ARR_CUFFING;
+                guard_pair(s, 1);
+                peo_logf("[ArrestNPC] 启动倒地跪压上铐 sus=0x%X cop=0x%X d=%.2f",
+                         s->suspect_slot, s->cop_slot, distance);
+                return;
+            }
+        }
         if (distance <= cfg->arrest_cop_detect_radius && sus_speed <= 0.6f)
             request_recovery(s, ctx);
         if (distance > cfg->arrest_start_dist && now - s->last_cmd_ms >= 1500U) {
@@ -1527,6 +1566,17 @@ static void step_contact(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConf
             peo_ref_valid(peo_ped_grappler(cop))) {
             finish_session(s, ctx, "other_grappler");
             return;
+        }
+        if (!s->scene_tried && !s->standing_seen && !native && !linked &&
+            cfg->arrest_anim_cap_ms) {
+            s->scene_tried = 1;
+            if (arrest_scene_start(cop, sus, 0, 0, now)) {
+                s->scene_active = 1;
+                guard_pair(s, 1);
+                peo_logf("[ArrestNPC] 启动站立双人上铐 sus=0x%X cop=0x%X d=%.2f",
+                         s->suspect_slot, s->cop_slot, distance);
+                return;
+            }
         }
         if (!peo_ped_set_handcuffs(sus, 1)) {
             finish_session(s, ctx, "cuff_component_unavailable");
@@ -1661,7 +1711,7 @@ static void step_session(ArrestSession *s, const PeoFrameCtx *ctx, const PeoConf
             s->stage = ARR_APPROACH;
             return;
         }
-        step_contact(s, ctx, cfg, distance, cuffed, gap);
+        step_contact(s, ctx, cfg, distance, cuffed, gap, wake_only);
         return;
     }
     /* 派车只表示已提交请求。只给一次已受理的请求单独计时，未受理的重试

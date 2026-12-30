@@ -145,7 +145,8 @@ static void update_contacts(const PeoFrameCtx *ctx, const PeoConfig *cfg, const 
         const CrimeContact *contact = &contacts[i];
         if (contact->state == CRIME_CONTACT_SKIP) continue;
         int pending = contact->state == CRIME_CONTACT_PENDING;
-        int hide = contact->state == CRIME_CONTACT_HIDE || !contact->stars;
+        int hide = contact->state == CRIME_CONTACT_HIDE || !contact->stars ||
+                   p->is_dead || (!pending && peo_law_case_closed(p->ref, p->incident_id));
         WantedBlipState *b = NULL, *free_slot = NULL;
         for (int j = 0; j < CRIME_BLIPS; ++j) {
             WantedBlipState *x = &g_blips[j];

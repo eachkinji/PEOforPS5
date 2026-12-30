@@ -29,12 +29,12 @@ static int duty_row(int token) {
 
 static const char *duty_blocked(void) {
     switch (get(PH_DUTY_REASON)) {
-        case DUTY_OK: return local_text("已到警局 · 选择警种后上岗", "At station · Choose a role to sign in");
+        case DUTY_OK: return local_text("任意地点可用 · 切换真实警员上岗", "Ready anywhere · Deploy as real officer");
         case DUTY_WANTED: return local_text("通缉期间无法上岗", "Wanted by police");
         case DUTY_GANG: return local_text("帮派行动尚未结束", "Gang operation active");
         case DUTY_CALL: return local_text("请先结束通话", "End the call first");
         case DUTY_PLAYER_CASE: return local_text("本人案件尚未结案", "You have an open case");
-        case DUTY_STATION: return local_text("请到警局 30 米内上岗", "Sign in within 30 m of a station");
+        case DUTY_STATION: return local_text("任意地点可用 · 切换真实警员上岗", "Ready anywhere · Deploy as real officer");
         case DUTY_SUSPENDED: return local_text("停职中 · 详见执勤报告", "Suspended · Check your report");
         default: return local_text("暂时无法上岗", "Duty unavailable");
     }
@@ -123,16 +123,15 @@ static void draw_shift(void) {
     snprintf(line, sizeof line, "‹  %s  ›", role_name());
     phone_text(TXT_GUARD, duty_view.active ? role_name() : line);
     if (duty_view.active)
-        snprintf(line, sizeof line, local_text("%s · %s · 按 × 下班", "%s · %s · × End shift"),
-                 agency_code(), dress_status());
-    phone_text(TXT_STARS, duty_view.active ? line : duty_view.dress >= 4 ? dress_status() :
-               local_text("未执勤 · 按 × 上岗", "Off duty · × Start shift"));
+        snprintf(line, sizeof line, local_text("%s · 真实警员执勤 · 按 × 下班", "%s · Officer active · × End shift"),
+                 agency_code());
+    phone_text(TXT_STARS, duty_view.active ? line :
+               local_text("未执勤 · 按 × 切换警员上岗", "Off duty · × Deploy as officer"));
     if (!duty_view.active) {
-        snprintf(line, sizeof line, local_text("警局签到 · %s · %s", "Sign in · %s · %s"), agency_code(), uniform_name());
+        snprintf(line, sizeof line, local_text("切警上岗 · %s · %s", "Deploy · %s · %s"), agency_code(), role_name());
         phone_text(TXT_REVIEW, line);
         phone_text(TXT_CRIME, station);
-        phone_text(TXT_WAVES, duty_view.dress >= 4 ?
-                   local_text("服装恢复后可再次上岗", "Wait for restoration before signing in") : duty_blocked());
+        phone_text(TXT_WAVES, duty_blocked());
     } else if (duty_view.offer) {
         snprintf(line, sizeof line, local_text("接警倒计时 · %d 秒", "Dispatch · %d s left"), get(PH_DUTY_SECONDS));
         phone_text(TXT_REVIEW, line);

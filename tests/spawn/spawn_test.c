@@ -163,10 +163,45 @@ static uint16_t *index_ptr = wear_indices;
 static _Alignas(8) uint8_t wear_data[0x400];
 static uint64_t wear_pools[16];
 static uint64_t *pools_ptr = wear_pools;
+static _Alignas(16) uint8_t fake_grapple_comp[0x700];
+static _Alignas(16) uint8_t fake_bb_comp[0x100];
+static uint32_t fake_ecs_mgr;
+static void *fake_ecs_mgr_ptr = &fake_ecs_mgr;
+static int grapple_comp_present, grapple_attaches, bb_clears;
+static uint64_t bb_cleared_keys[4];
+
+static void *get_grapple_component(uint32_t slot) {
+    assert(slot);
+    return grapple_comp_present ? fake_grapple_comp : NULL;
+}
+static void *attach_component(void *mgr, void *ped, uint32_t key, uint32_t id,
+                              uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) {
+    assert(mgr == &fake_ecs_mgr && ped && id == PEO_ECS_COMP_GRAPPLE_ID);
+    assert(a == 1U && b == 1U && c == 1U && d == 1U && e == 5U);
+    (void)key;
+    grapple_comp_present = 1;
+    ++grapple_attaches;
+    return fake_grapple_comp;
+}
+static void *get_bb_component(uint32_t slot) {
+    assert(slot);
+    return fake_bb_comp;
+}
+static void clear_bb_key(void *bb, uint64_t key) {
+    assert(bb == fake_bb_comp + OFF_BB_COMP_BLACKBOARD);
+    if (bb_clears < 4) bb_cleared_keys[bb_clears] = key;
+    ++bb_clears;
+}
+
 static uintptr_t mapped(uint32_t rva) {
     if (rva == PS5_RVA_ECS_COMP_STRIDE) return (uintptr_t)&wear_width;
     if (rva == PS5_RVA_ECS_INDEX_TABLE) return (uintptr_t)&index_ptr;
     if (rva == PS5_RVA_ECS_POOL_TABLE) return (uintptr_t)&pools_ptr;
+    if (rva == PS5_RVA_ECS_MANAGER) return (uintptr_t)&fake_ecs_mgr_ptr;
+    if (rva == PS5_RVA_FN_ATTACH_COMP) return (uintptr_t)&attach_component;
+    if (rva == PS5_RVA_FN_GET_GRAPPLE_COMP) return (uintptr_t)&get_grapple_component;
+    if (rva == PS5_RVA_FN_GET_BB_COMP) return (uintptr_t)&get_bb_component;
+    if (rva == PS5_RVA_FN_BB_CLEAR_KEY) return (uintptr_t)&clear_bb_key;
     if (rva == PS5_RVA_NATIVE_LOCK) return (uintptr_t)&fake_native_lock;
     if (rva == PS5_RVA_NATIVE_LOCK_FN) return (uintptr_t)&fake_lock_take;
     if (rva == PS5_RVA_NATIVE_UNLOCK_FN) return (uintptr_t)&fake_lock_drop;
@@ -583,7 +618,10 @@ static void test_custody_tasks(void) {
     assert(custody.holsters == 2);
     assert(!peo_task_standing_arrest(invalid, suspect) && !peo_task_standing_arrest(created, invalid));
     assert(!peo_task_standing_arrest(created, created) && !custody.grapple_calls);
+    grapple_comp_present = grapple_attaches = 0;
+    fake_grapple_comp[OFF_GRAPPLE_COMP_FLAGS] = 0U;
     assert(peo_task_standing_arrest(created, suspect));
+    assert(grapple_attaches == 1 && (fake_grapple_comp[OFF_GRAPPLE_COMP_FLAGS] & 4U) == 4U);
     assert(!peo_task_standing_arrest(created, suspect) && custody.grapple_calls == 2);
     assert(peo_ref_equal(peo_ped_grappler(suspect), created));
     assert(peo_ped_grapple_action(created) == PEO_ARREST_STANDING_ACTION);
@@ -598,9 +636,12 @@ static void test_custody_tasks(void) {
     assert(!peo_ped_set_handcuffs(created, 1)); /* 槽被其他角色复用 */
     assert(custody.lookups == 2 && !custody.sets);
     custody.component[1] = (uintptr_t)actor | 15U;
+    bb_clears = 0;
     assert(peo_ped_set_handcuffs(created, 1));
+    assert(bb_clears == 2 && bb_cleared_keys[0] == PEO_BB_KEY_HANDS_UP_1 &&
+           bb_cleared_keys[1] == PEO_BB_KEY_HANDS_UP_2);
     peo_ped_set_handcuffs(created, 0);
-    assert(custody.lookups == 4 && custody.sets == 2);
+    assert(bb_clears == 2 && custody.lookups == 4 && custody.sets == 2);
     peo_task_go_to_entity(created, (PeoEntityRef){9, 24}, 3500, 1.25f, 2.f);
     peo_task_enter_vehicle(created, (PeoEntityRef){103, 42}, 6500, -1, 1.5f, 16);
     peo_task_gang_run_to(created, road);

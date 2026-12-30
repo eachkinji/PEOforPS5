@@ -242,24 +242,26 @@ static void participation(void) {
     sim[1].sight=1;
     tick(400);
     int32_t *v=publish();
-    int token=v[PH_DUTY_OFFER];
-    assert(token && v[PH_CALLOUT_ID]==CO_GANG_CROSSFIRE && !route_pin);
-    assert(duty_board_respond(&frame,token,0));
+    /* 免接单直派模式：发现高优现场大案后直接自动激活并落标，不再停留 20 秒接警倒计时 */
+    int token=v[PH_DUTY_EVENT_ACTIVE];
+    assert(token && !v[PH_DUTY_OFFER] && v[PH_CALLOUT_ID]==CO_GANG_CROSSFIRE && route_pin && started==2);
+    tick(400);
+    assert(sim[0].watching && !sim[1].watching);
+    assert(duty_board_leave(&frame,token) && !route_pin);
     assert(mod_callouts_find(first)->declined && sim[0].owned && !sim[0].released);
-    int other=publish()[PH_DUTY_OFFER];
-    assert(other && other!=token && v[PH_CALLOUT_ID]==CO_ACCIDENT);
-    assert(!duty_board_respond(&frame,token,1));
-    assert(duty_board_respond(&frame,other,1) && route_pin && started==2);
+    v=publish();
+    int other=v[PH_DUTY_EVENT_ACTIVE];
+    assert(other && other!=token && v[PH_CALLOUT_ID]==CO_ACCIDENT && route_pin && started==2);
     tick(400);
     assert(sim[1].watching && !sim[0].watching);
     assert(duty_board_leave(&frame,other) && !route_pin);
     sim[0].state=sim[1].state=2;
     tick(100);
     assert(mod_callouts_find(first)->resolved && mod_callouts_find(second)->resolved);
-    assert(sim[0].released==1 && sim[1].released==1 && !publish()[PH_DUTY_OFFER]);
+    assert(sim[0].released==1 && sim[1].released==1 && !publish()[PH_DUTY_EVENT_ACTIVE]);
     tick(5100);
     assert(!mod_callouts_find(first)->id && !mod_callouts_find(second)->id);
-    puts("PASS readiness, actual detection before offers, decline, stale token, acceptance and leaving never create or erase actors");
+    puts("PASS readiness, actual detection before auto-dispatch, leaving and clearance never create or erase actors");
 }
 static void loss_during_custody(void) {
     setup();
@@ -269,7 +271,7 @@ static void loss_during_custody(void) {
     sim[0].known=1;
     tick(400);
     int32_t *v=publish();
-    assert(duty_board_respond(&frame,v[PH_DUTY_OFFER],1) && route_pin);
+    assert(v[PH_DUTY_EVENT_ACTIVE] && route_pin);
     sim[0].state=-1;
     tick(400);
     v[PH_DUTY_SELECTED]=91;
@@ -285,11 +287,9 @@ static void independent_clock(void) {
     uint32_t serial=inject(0,CO_ACCIDENT);
     sim[0].sight=1;
     tick(400);
-    int offer=publish()[PH_DUTY_OFFER];
-    assert(offer && !duty_board_respond(&frame,offer+1,1));
-    tick(20000);
-    publish();
-    assert(!duty_board_respond(&frame,offer,1) && sim[0].owned && mod_callouts_find(serial)->declined);
+    int active_tok=publish()[PH_DUTY_EVENT_ACTIVE];
+    assert(active_tok && route_pin && mod_callouts_find(serial)->accepted);
+    assert(duty_board_leave(&frame,active_tok) && !route_pin && sim[0].owned && mod_callouts_find(serial)->declined);
     frame.player_on_duty=0;
     sim[0].state=2;
     tick(100);

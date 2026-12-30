@@ -23,7 +23,7 @@ static int32_t serial;
 static uint32_t discipline_ms;
 static int penalized;
 static struct {
-    int offer, patrol, kind, cycle, waiting, announced, held, declined;
+    int offer, patrol, kind, cycle, waiting, announced, held, declined, auto_focus;
     int seen[PEO_DUTY_MAX], head;
     uint32_t site_serial, actor_serial;
     struct { int token; uint32_t serial; } rows[PEO_DUTY_MAX];
@@ -136,6 +136,28 @@ int duty_station_near(PeoVec3 pos) {
     return id && peo_dist_sq(pos, stations[id-1]) <= 900.f;
 }
 
+int duty_station_nearest_pos(PeoVec3 from, int skip_index, PeoVec3 *out_pos) {
+    if (!out_pos) return 0;
+    enum { N = (int)(sizeof(stations) / sizeof(stations[0])) };
+    int idx[N];
+    float dists[N];
+    for (int i = 0; i < N; ++i) {
+        idx[i] = i;
+        dists[i] = peo_dist_sq(from, stations[i]);
+    }
+    for (int i = 0; i < N - 1; ++i) {
+        for (int j = i + 1; j < N; ++j) {
+            if (dists[j] < dists[i]) {
+                float td = dists[i]; dists[i] = dists[j]; dists[j] = td;
+                int ti = idx[i]; idx[i] = idx[j]; idx[j] = ti;
+            }
+        }
+    }
+    if (skip_index < 0 || skip_index >= N) skip_index = 0;
+    *out_pos = stations[idx[skip_index]];
+    return 1;
+}
+
 static void clear_pin(DutyPin *pin, const PeoFrameCtx *ctx) {
     if (pin->handle && ctx && !ctx->player_valid) {
         pin->station = -1; /* Retry cleanup as soon as the world is valid. */
@@ -205,18 +227,26 @@ void duty_board_reset(const PeoFrameCtx *ctx) {
 
 void duty_board_start(uint32_t now) {
     board.held = 0;
+    board.auto_focus = 0;
     board.since = now;
-    board.delay = 10000U + now % 15001U;
+    board.delay = 25000U; /* 优先等待真实犯罪派发，25 秒仍无真实警情才兜底巡逻点 */
 }
 
 void duty_board_idle(uint32_t now) {
+    board.auto_focus = 0;
     board.since = now;
-    board.delay = 20000U + now % 30001U;
+    board.delay = 25000U + now % 5001U; /* 结案后优先派发真实犯罪，25-30 秒后才兜底巡逻 */
 }
 
 int duty_board_active(void) { return board.patrol != 0; }
 
 int duty_board_offered_actor(void) { return board.kind ? 0 : board.offer; }
+
+int duty_board_take_auto_focus(void) {
+    int tok = board.auto_focus;
+    board.auto_focus = 0;
+    return tok;
+}
 
 /* The phone's eight rows are a projection, never the identity of a crime. */
 void duty_board_track(int row, int token, uint32_t serial_id) {
@@ -337,7 +367,7 @@ static int patrol_done(const PeoFrameCtx *ctx, float distance) {
     return ctx->now_ms - board.arrived >= duration;
 }
 
-static void invite_notice(const int32_t *v, int row_index) {
+static void dispatch_notice(const int32_t *v, int row_index) {
     if (board.announced || !peo_ctrl()->cfg.crime_notify) return;
     int en = !peo_language_chinese();
     static const char *const tasks[][2] = {{"巡逻到场","Patrol"}, {"下车步巡 8 秒","Foot patrol 8 s"},
@@ -348,9 +378,9 @@ static void invite_notice(const int32_t *v, int row_index) {
     int dir = row ? row[DUTY_BEARING] : v[PH_DUTY_EVENT_DIR];
     int m = row ? row[DUTY_METERS] : v[PH_DUTY_EVENT_M];
     static char message[168];
-    peo_snprintf(message, sizeof(message), en ? "%s  %s  %s %d m  Hold Right, then X (%ds)" :
-                 "%s  %s  %s %d米  长按右再按×接警（%d秒）",
-                 peo_duty_agency_code(v[PH_DUTY_AGENCY]), what, duty_bearing_text[dir][en], m, v[PH_DUTY_SECONDS]);
+    peo_snprintf(message, sizeof(message), en ? "%s  Dispatch: %s  %s %d m" :
+                 "%s  调度指派：%s  %s %d米",
+                 peo_duty_agency_code(v[PH_DUTY_AGENCY]), what, duty_bearing_text[dir][en], m);
     board.announced = peo_hud_try_notice(message);
 }
 
@@ -394,64 +424,79 @@ void duty_board_publish(const PeoFrameCtx *ctx, int32_t *v) {
             duty_board_busy(ctx);
             return;
         }
-    } else {
+        /* 若正在执行普通巡逻点且此时出现真实犯罪，立刻取消巡逻并切入真犯罪派发 */
+        if (board.kind >= 1 && board.kind <= 3 && !board.held) {
+            int existing;
+            int best = priority_row(v, &existing);
+            int has_row = (best >= 0 && v[PH_DUTY_AT(best, DUTY_STATE)] != DUTY_PENDING);
+            int has_site = (call->site && call->stage >= 2 && !call->accepted && !call->resolved && !board.site_serial);
+            if (has_row || has_site) {
+                clear_pin(&route_pin, ctx);
+                board.patrol = board.kind = board.waiting = 0;
+            }
+        }
+    }
+    if (!board.patrol) {
         if (board.held) return;
         int existing;
         int best = priority_row(v, &existing);
-        if (board.offer && !board.kind && existing>=0 && v[PH_DUTY_AT(existing,DUTY_STATE)]==DUTY_PENDING) {
-            /* Retain the token across LAW handover; only a bound case can be accepted. */
-            board.opened=now;
-            return;
-        }
-        if (board.offer && (now - board.opened >= INVITE_MS || (!board.kind && existing < 0))) {
-            if (board.actor_serial && now-board.opened>=INVITE_MS)
-                mod_callouts_reply(ctx,board.actor_serial,0);
-            duty_board_busy(ctx);
-            return;
-        }
-        /* An unaccepted routine invitation may yield to a real case. */
-        if (call->site && call->stage>=2 && !call->accepted && !call->resolved &&
-            !board.offer && !board.site_serial && (best < 0 ||
-            (peo_callouts[call->id].family==CO_SHOOTOUT &&
-             duty_response_tier(v[PH_DUTY_AT(best,DUTY_KIND)],v[PH_DUTY_AT(best,DUTY_STARS)])<2))) {
-            board.kind = 4;
-            board.site_serial = call->serial;
-            board.goal = call->point;
-            board.offer = duty_next_token();
-            board.opened = now;
+        /* 免接单直派模式：有现成活跃嫌犯行直接绑定主案；有现场大案直接激活前往，不再要求按键确认 */
+        if (best >= 0 && v[PH_DUTY_AT(best, DUTY_STATE)] != DUTY_PENDING) {
+            int tok = v[PH_DUTY_AT(best, DUTY_TOKEN)];
+            board.kind = 0;
+            board.offer = 0;
+            board.auto_focus = tok;
+            board.actor_serial = row_serial(best, tok);
+            board.seen[board.head] = tok;
+            board.head = (board.head + 1) % PEO_DUTY_MAX;
             board.announced = 0;
+            const PeoCalloutInfo *actor = mod_callouts_find(board.actor_serial);
+            if (actor->noticed && !actor->site) {
+                v[PH_CALLOUT_ID] = actor->id;
+                v[PH_CALLOUT_STAGE] = actor->stage;
+            }
+            dispatch_notice(v, best);
+            return;
         }
-        if ((!board.offer && ((best >= 0 && (call->id ||
-                v[PH_DUTY_AT(best,DUTY_STATE)]==DUTY_INQUIRY)) || now - board.since >= board.delay)) ||
-            (board.kind && board.kind != 4 && best >= 0)) {
-            if (best >= 0) {
-                board.kind = 0;
-                board.offer = v[PH_DUTY_AT(best,DUTY_TOKEN)];
-                board.actor_serial = row_serial(best,board.offer);
-                board.seen[board.head] = board.offer;
-                board.head = (board.head + 1) % PEO_DUTY_MAX;
-                existing = best;
-            } else if (call->id || v[PH_CALLOUT_MASK] || v[PH_DUTY_ROLE] == DUTY_ROLE_SWAT || v[PH_DUTY_COUNT] || !patrol_destination(ctx)) {
-                board.since = now;
-                board.delay = 3000U;
+        if (call->site && call->stage >= 2 && !call->accepted && !call->resolved &&
+            !board.site_serial) {
+            int tok = duty_next_token();
+            if (tok && mod_callouts_reply(ctx, call->serial, 1)) {
+                board.kind = 4;
+                board.site_serial = call->serial;
+                board.goal = call->point;
+                board.patrol = tok;
+                board.offer = 0;
+                board.started = now;
+                board.announced = 0;
+                duty_career_taken();
+                place_pin(&route_pin, board.goal, 0);
+                v[PH_CALLOUT_ID] = call->id;
+                v[PH_CALLOUT_STAGE] = call->stage;
+                v[PH_DUTY_EVENT] = board.kind;
+                v[PH_DUTY_EVENT_ACTIVE] = board.patrol;
+                v[PH_DUTY_EVENT_M] = (int)peo_dist(ctx->player_pos, board.goal);
+                v[PH_DUTY_EVENT_DIR] = duty_direction(ctx->player_pos, board.goal);
+                dispatch_notice(v, -1);
                 return;
             }
-            board.opened = now;
-            board.announced = 0;
         }
-        if (!board.offer) return;
-        v[PH_DUTY_OFFER] = board.offer;
-        v[PH_DUTY_SECONDS] = (int)((INVITE_MS - (now - board.opened) + 999U) / 1000U);
-        if (!board.kind) {
-            board.actor_serial=row_serial(existing,board.offer);
-            const PeoCalloutInfo *actor=mod_callouts_find(board.actor_serial);
-            if (actor->noticed && !actor->site) {
-                v[PH_CALLOUT_ID]=actor->id;
-                v[PH_CALLOUT_STAGE]=actor->stage;
-            }
-            invite_notice(v,existing);
+        if (now - board.since >= board.delay && !call->id && !v[PH_DUTY_COUNT] &&
+            v[PH_DUTY_ROLE] != DUTY_ROLE_SWAT && patrol_destination(ctx)) {
+            board.patrol = board.offer;
+            board.offer = 0;
+            board.started = now;
+            board.announced = 0;
+            duty_career_taken();
+            place_pin(&route_pin, board.goal, 0);
+            v[PH_DUTY_EVENT] = board.kind;
+            v[PH_DUTY_EVENT_ACTIVE] = board.patrol;
+            v[PH_DUTY_EVENT_M] = (int)peo_dist(ctx->player_pos, board.goal);
+            v[PH_DUTY_EVENT_DIR] = duty_direction(ctx->player_pos, board.goal);
+            dispatch_notice(v, -1);
             return;
         }
+        return;
     }
     if (board.site_serial && board.site_serial==call->serial) {
         v[PH_CALLOUT_ID]=call->id;
@@ -461,5 +506,4 @@ void duty_board_publish(const PeoFrameCtx *ctx, int32_t *v) {
     v[PH_DUTY_EVENT_ACTIVE] = board.patrol;
     v[PH_DUTY_EVENT_M] = (int)peo_dist(ctx->player_pos, board.goal);
     v[PH_DUTY_EVENT_DIR] = duty_direction(ctx->player_pos, board.goal);
-    if (board.offer) invite_notice(v, -1);
 }

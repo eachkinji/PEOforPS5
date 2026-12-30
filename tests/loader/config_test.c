@@ -26,8 +26,8 @@ static void check_reference_config(const char *path) {
         assert(cfg.crime_one_circle && !cfg.crime_skip_cop_radius);
         assert(!cfg.pursuit_quota1 && cfg.pursuit_escape_speed == 200.f);
         assert(cfg.pursuit_legacy_timing == (i == 1));
-        assert(cfg.pursuit_step12_sec == (i == 2 ? 0 : 45));
-        assert(cfg.pursuit_step45_sec == (i == 2 ? 3600 : 150));
+        assert(cfg.pursuit_step12_sec == (i == 2 ? 0 : 35));
+        assert(cfg.pursuit_step45_sec == (i == 2 ? 3600 : 95));
     }
     /* The retired single-case default in a legacy configuration
      * must not silently suppress the next witness after an upgrade. */

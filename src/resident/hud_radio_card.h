@@ -214,8 +214,24 @@ static void vr_drop_facts(uint32_t now) {
     intel.received=now;
 }
 
+static struct {
+    uint8_t active, switching, en;
+    char unit[44], status[56], target[64];
+} radio_duty;
+
+static void vr_set_duty_card(int active, int switching, int en,
+                             const char *unit, const char *status, const char *target) {
+    radio_duty.active = active ? 1U : 0U;
+    radio_duty.switching = switching ? 1U : 0U;
+    radio_duty.en = en ? 1U : 0U;
+    peo_snprintf(radio_duty.unit, sizeof(radio_duty.unit), "%s", unit ? unit : "");
+    peo_snprintf(radio_duty.status, sizeof(radio_duty.status), "%s", status ? status : "");
+    peo_snprintf(radio_duty.target, sizeof(radio_duty.target), "%s", target ? target : "");
+}
+
 void mod_hud_radio_case(const PeoRadioCase *snapshot,uint32_t now) {
-    if (!intel.enabled || intel.preview) return;
+    if ((!intel.enabled && !radio_duty.active) || intel.preview) return;
+    if (!intel.enabled && radio_duty.active) intel.english = radio_duty.en;
     unsigned waiting=intel.waiting;
     intel.waiting=0;
     if (!snapshot || snapshot->count>PEO_RADIO_PERSON_CAP) return;
@@ -338,7 +354,17 @@ static void intel_expire_facts(uint32_t now) {
 
 
 static void radio_card_tick(uint32_t now) {
-    if (!intel.enabled || !intel.valid || intel.paused) return;
+    if (radio_duty.active && !intel.preview) {
+        intel.paused = 0;
+        intel.english = radio_duty.en;
+        if (!intel.valid) {
+            intel_touch(now);
+            card.role = VR_ASSIGNED;
+            card.started = card.changed = card.title_ms = now;
+        }
+        if (card.role != VR_WANTED && card.role != VR_CLEARED) card.role = VR_ASSIGNED;
+    }
+    if ((!intel.enabled && !radio_duty.active) || !intel.valid || intel.paused) return;
     if (intel.queued && now-intel.notice_ms>=INTEL_NOTICE+INTEL_FADE) {
         unsigned unit=intel.queue[0];
         vr_finish_notice(unit,now);
@@ -349,7 +375,7 @@ static void radio_card_tick(uint32_t now) {
     if (intel.report.role) intel_expire_facts(now);
     if (intel.report.phase==PEO_PHASE_INACTIVE && now-intel.phase_ms>=CARD_CLOSE+INTEL_FADE) {
         vr_drop_facts(now);
-        if (!intel.has_case) {
+        if (!intel.has_case && !radio_duty.active) {
             card_pages=0; card.initialized=0; intel.valid=0;
             return;
         }
@@ -359,12 +385,14 @@ static void radio_card_tick(uint32_t now) {
     }
     if (card.pending_end && now-card.end_ms>=CARD_CLOSE+INTEL_FADE) {
         card.retired=card.role!=VR_CLEARED && roster.active==0;
-        intel.has_case=0; card.pending_end=0; card.role=VR_LISTEN;
+        intel.has_case=0; card.pending_end=0; card.role=radio_duty.active ? VR_ASSIGNED : VR_LISTEN;
         vr_drop_facts(now);
-        card_pages=0; card.initialized=0; intel.valid=0;
-        return;
+        if (!radio_duty.active) {
+            card_pages=0; card.initialized=0; intel.valid=0;
+            return;
+        }
     }
-    if (!intel.has_case && now-intel.updated>=INTEL_HOLD+INTEL_FADE && !card.pending_end) {
+    if (!intel.has_case && !radio_duty.active && now-intel.updated>=INTEL_HOLD+INTEL_FADE && !card.pending_end) {
         card_pages=0; card.initialized=0; intel.valid=0;
         return;
     }
@@ -425,10 +453,10 @@ static float vr_card_layout(uint32_t now) {
     unsigned first=!card.initialized;
     if (first) { card.initialized=1; card.intro=now; card.last=now; card.opacity=1; }
     unsigned dt=now-card.last; card.last=now;
-    unsigned age=intel.has_case?0:now-intel.updated;
-    if (!intel.has_case && v->phase==PEO_PHASE_INACTIVE && now-intel.phase_ms>=CARD_CLOSE)
+    unsigned age=(intel.has_case || radio_duty.active)?0:now-intel.updated;
+    if (!intel.has_case && !radio_duty.active && v->phase==PEO_PHASE_INACTIVE && now-intel.phase_ms>=CARD_CLOSE)
         age=INTEL_HOLD+(now-intel.phase_ms-CARD_CLOSE);
-    if (card.pending_end) {
+    if (card.pending_end && !radio_duty.active) {
         unsigned elapsed=now-card.end_ms;
         age=elapsed<CARD_CLOSE?0:INTEL_HOLD+elapsed-CARD_CLOSE;
     }
@@ -446,7 +474,10 @@ static float vr_card_layout(uint32_t now) {
     int sight=!context && v->sight?v->sight:board?
               (!open?PEO_STOPPED:seen?PEO_SEEN:observed?PEO_LOST:0):0;
     unsigned phase=vr_police_phase(sight);
-    const char *headline=context?intel_tr("警情","Incident"):vr_report_title(sight,phase);
+    const char *headline=context?intel_tr("警情","Incident"):
+                         (radio_duty.active && !intel.has_case && radio_duty.target[0]) ? radio_duty.target :
+                         (radio_duty.active && !intel.has_case) ? intel_tr("巡逻执勤","On Duty") :
+                         vr_report_title(sight,phase);
     if (sight==PEO_LOST && !card.lost) card.lost_ms=now;
     card.lost=sight==PEO_LOST;
     unsigned stamp=intel.has_case?card.changed:heard?intel.received:card.changed;
@@ -479,9 +510,10 @@ static float vr_card_layout(uint32_t now) {
     }
     int summary=dense || intel.compact;
     unsigned facts=location+vehicle;
+    int duty_bar=radio_duty.active && radio_duty.unit[0];
     float goal=VR_CARD_WIDTH;
-    float height=18+24+((facts || clothes || people || intel.has_case || n || tags.count)?15:0)+
-                 facts*25+clothes+((tags.count+2)/3)*26+(people?29:0)+(intel.has_case?29:0)+
+    float height=18+24+((duty_bar || facts || clothes || people || intel.has_case || n || tags.count)?15:0)+
+                 (duty_bar?28:0)+facts*25+clothes+((tags.count+2)/3)*26+(people?29:0)+(intel.has_case?29:0)+
                  (board?vr_rows_height(summary):0)+((n+1)/2)*29;
     float fw=vr_spring(&card.w,goal,dt,first),fh=vr_spring(&card.h,height,dt,first);
     float w=vr_width(fw,p),h=vr_height(fh,p),top=140+.5f*(fh-h),inner=goal-28;
@@ -506,6 +538,14 @@ static float vr_card_layout(uint32_t now) {
             if (card.role==VR_LISTEN && phase!=PEO_PHASE_INACTIVE)
                 vr_sweep(phase,46,y+7,inner,now-(card.signal?card.signal_ms:card.started));
             y+=15;
+        }
+        if (duty_bar) {
+            unsigned bar_ink = radio_duty.switching ? 0xffd178 : 0x90d6ff;
+            vr_rect(46,y,inner,23,bar_ink,(int)(a*.11f));
+            vr_rect(46,y,3,23,bar_ink,a);
+            vr_text(radio_duty.unit,54,y+11.5f,132,12,bar_ink,a,0,0,42);
+            vr_text(radio_duty.status,188,y+11.5f,inner-146,12,VR_MAIN,a,2,0,42);
+            y+=28;
         }
         y=vr_draw_tags(&tags,y,inner,a);
         if (vehicle) {

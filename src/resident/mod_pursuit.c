@@ -13,10 +13,11 @@
 #define PURSUIT_PATROL_RADIUS 85.f
 #define PURSUIT_UNCOVERED_SEC 10U
 #define PURSUIT_DRIVE_BYPASS 0x00110214U
-#define PURSUIT_UNSTUCK_STALL_MS 2500U
-#define PURSUIT_UNSTUCK_DUR_MS 1150U
-#define PURSUIT_FOOT_REISSUE_MS 4500U
-#define PURSUIT_FOOT_STALL_MS 2200U
+#define PURSUIT_UNSTUCK_STALL_MS 1800U
+#define PURSUIT_UNSTUCK_DUR_MS 1050U
+#define PURSUIT_ENGINE_BAIL_HP 180.0f
+#define PURSUIT_FOOT_REISSUE_MS 3600U
+#define PURSUIT_FOOT_STALL_MS 1900U
 
 enum PursuitPause { PURSUING, SUSPENDED, LOST_CONTACT, STOPPED_IN_SIGHT };
 
@@ -24,6 +25,8 @@ typedef struct EscapeAux {
     PeoVec3  stall_pos;
     uint32_t stall_ms, unstuck_ms, foot_ms, bail_ms, foot_stall_ms;
     uint8_t  stalled, unstuck_active, unstuck_tries, bailed_from_car, foot_stalled, foot_turn;
+    uint8_t  tuned_stars;
+    PeoEntityRef tuned_veh;
 } EscapeAux;
 
 typedef struct PursuitTrack {
@@ -39,7 +42,8 @@ typedef struct AssistedEscape {
     PeoEntityRef ref, escape_vehicle, escape_cop;
     PeoVec3 escape_origin;
     uint32_t slot, incident, sampled_ms, escape_ms, slow_ms;
-    uint8_t slow;
+    uint32_t last_esc_ms, step_ms, last_raise_ms;
+    uint8_t slow, esc_started, base_stars, tier, raise_attempts;
     EscapeAux aux;
 } AssistedEscape;
 
@@ -85,6 +89,10 @@ void mod_pursuit_shutdown(const PeoFrameCtx *ctx) {
 }
 
 static void check_player(const PeoFrameCtx *ctx) {
+    if (ctx->duty_handoff && peo_ref_valid(g_pursuit_player)) {
+        g_pursuit_player = ctx->player_ref;
+        return;
+    }
     if (!peo_ref_equal(ctx->player_ref, g_pursuit_player)) {
         mod_pursuit_shutdown(ctx);
         g_pursuit_player = ctx->player_ref;
@@ -179,11 +187,30 @@ static float escape_speed_for(const PeoConfig *cfg, int stars) {
         else if (speed > 200.f) speed = 200.f;
         return speed;
     }
-    if (stars >= 5) return 50.f;
-    if (stars == 4) return 45.f;
-    if (stars == 3) return 40.f;
-    if (stars == 2) return 34.f;
-    return 26.f;
+    if (stars >= 5) return 62.f;
+    if (stars == 4) return 55.f;
+    if (stars == 3) return 48.f;
+    if (stars == 2) return 40.f;
+    return 32.f;
+}
+
+/* 按星级强化在逃车辆动力与极速，避免逃犯被巡逻车几秒轻易碾压追平。 */
+static void apply_escape_vehicle_tuning(PeoEntityRef ref, PeoEntityRef vehicle,
+                                        int stars, float speed, EscapeAux *aux) {
+    if (!peo_ref_valid(vehicle)) return;
+    int s = stars < 1 ? 1 : stars > 5 ? 5 : stars;
+    if (!peo_ref_equal(aux->tuned_veh, vehicle) || aux->tuned_stars != (uint8_t)s) {
+        static const float power_tbl[5] = { 1.12f, 1.20f, 1.28f, 1.35f, 1.42f };
+        static const float top_tbl[5]   = { 12.0f, 18.0f, 24.0f, 30.0f, 36.0f };
+        peo_veh_set_cheat_power(vehicle, power_tbl[s - 1]);
+        peo_veh_modify_top_speed(vehicle, top_tbl[s - 1]);
+        aux->tuned_veh = vehicle;
+        aux->tuned_stars = (uint8_t)s;
+    }
+    peo_ped_set_driver_ability(ref, 1.0f);
+    peo_ped_set_driver_aggr(ref, 1.0f);
+    peo_task_set_drive_cruise_speed(ref, speed);
+    peo_task_set_drive_style(ref, PURSUIT_DRIVE_BYPASS);
 }
 
 static void foot_escape_step(const PeoFrameCtx *ctx, const PeoConfig *cfg, PeoEntityRef ref,
@@ -225,8 +252,13 @@ static void foot_escape_step(const PeoFrameCtx *ctx, const PeoConfig *cfg, PeoEn
         dy = ry;
         aux->foot_stalled = 0;
     }
-    PeoVec3 dest = {pos.x + dx * 55.f, pos.y + dy * 55.f, pos.z};
-    peo_task_gang_run_to(ref, dest);
+    if (!stuck && has_pursuer && peo_ref_valid(p_ref)) {
+        /* 优先使用原生逃离警员任务，支持自动翻墙、绕巷躲避追击 */
+        peo_task_flee_ped(ref, p_ref, 0, 12000);
+    } else {
+        PeoVec3 dest = {pos.x + dx * 65.f, pos.y + dy * 65.f, pos.z};
+        peo_task_gang_run_to(ref, dest);
+    }
     aux->foot_ms = now;
     if (cfg->debug_log)
         peo_logf("[PursuitDispatch] foot_escape slot=0x%X stuck=%d", slot, stuck);
@@ -268,6 +300,23 @@ static void drive_escape_step(const PeoFrameCtx *ctx, const PeoConfig *cfg,
 
     int force_reissue = 0;
     int active_flee = stars >= 2 || peo_ped_is_fleeing(ref);
+    /* 发动机重损或着火濒临熄火且车速过慢：果断弃车转入高速徒步冲刺，不坐以待毙 */
+    if (!fresh && active_flee && vspd < 4.5f &&
+        peo_veh_get_engine_health(vehicle) <= PURSUIT_ENGINE_BAIL_HP &&
+        peo_task_can_issue(ref) && !peo_is_suspect_in_arrest_session(slot) &&
+        !peo_ped_is_cuffed(ref) && !peo_ped_is_being_arrested(ref) &&
+        driver_state(ref, vehicle) == DRIVER_CONFIRMED) {
+        peo_task_leave_any_vehicle(ref, 0, 256);
+        *escape_vehicle = (PeoEntityRef){0};
+        aux->unstuck_tries = 0;
+        aux->stalled = 0;
+        aux->bailed_from_car = 1;
+        aux->bail_ms = now;
+        *escape_ms = now;
+        if (cfg->debug_log)
+            peo_logf("[PursuitDispatch] bail_engine_damaged slot=0x%X t=%u", slot, now);
+        return;
+    }
     if (!fresh && !cfg->pursuit_escape_reissue_ms && active_flee) {
         if (vspd < 1.8f && peo_dist_sq(vpos, aux->stall_pos) < 2.25f * 2.25f) {
             if (!aux->stalled) {
@@ -344,6 +393,7 @@ static void drive_escape_step(const PeoFrameCtx *ctx, const PeoConfig *cfg,
     float speed = escape_speed_for(cfg, stars);
     if (has_cop) peo_task_veh_flee_coord(ref, vehicle, cop_pos, speed);
     else peo_task_veh_drive_wander(ref, vehicle, speed, PURSUIT_DRIVE_BYPASS);
+    apply_escape_vehicle_tuning(ref, vehicle, stars, speed, aux);
     *escape_vehicle = vehicle;
     *escape_cop = has_cop ? cop_ref : (PeoEntityRef){0};
     if (has_cop) *escape_origin = cop_pos;
@@ -571,12 +621,17 @@ static int update_track(const PeoFrameCtx *ctx, const PeoConfig *cfg, PursuitTra
         t->stopped_ms = 0;
         if (t->paused != LOST_CONTACT)
             peo_logf("[PursuitDispatch] id=0x%X sight=search elapsed=%ums", incident, t->elapsed_ms);
-        /* 只累计连续失联的采样间隔。任务保护冻结进度，恢复首帧不补算。 */
+        /* 失联搜索期仍以 0.35 倍速缓慢累计案件持续时间，避免过弯短暂断视阻断渐进升星。 */
         if (t->paused == LOST_CONTACT) {
             if (delta >= PURSUIT_LOST_MS - t->lost_ms)
                 return end_pursuit(ctx, t, "lost_contact",
                                    !recovering && !peo_ped_is_in_combat(t->ref) && !peo_ped_is_shooting(t->ref));
             t->lost_ms += delta;
+            uint32_t slow_dt = (delta * 35U) / 100U;
+            if (slow_dt && !cfg->pursuit_legacy_timing && stars >= 1 && stars < 5 &&
+                stars == t->base_stars && t->tier <= stars) {
+                t->step_ms += slow_dt > 1000U ? 1000U : slow_dt;
+            }
         }
         t->paused = LOST_CONTACT;
         return 1;
@@ -672,7 +727,73 @@ static int update_track(const PeoFrameCtx *ctx, const PeoConfig *cfg, PursuitTra
     return 1;
 }
 
-/* 辅助模式下同步强化逃犯驾车/徒步逃逸、卡车脱困与弃车逃生，不改动模式 1..3 的纯观察路径。 */
+/* 辅助模式随案件时长逐步自动升星：目击/追缉/交火 1.0x 累计，失联搜索 0.35x 缓慢累计，
+ * 到达各星级阶梯阈值后自动核实组件归属并升星，同步调度更强警力支援。 */
+static void advance_assisted_escalation(const PeoFrameCtx *ctx, const PeoConfig *cfg,
+                                        const PeoPedSnap *p, AssistedEscape *e, int visible) {
+    if (p->wanted_level < 1 || p->wanted_level >= 5 || p->wanted_level < cfg->pursuit_min_stars)
+        return;
+    if (peo_is_gang_member_slot(p->slot) || peo_is_suspect_in_arrest_session(p->slot) ||
+        peo_ent_is_dead(p->ref) || peo_ped_is_fatally_injured(p->ref) ||
+        peo_ped_is_cuffed(p->ref) || peo_ped_is_being_arrested(p->ref) ||
+        peo_ped_incapacitated(ctx, p->ref)) return;
+
+    uint32_t now = ctx->now_ms;
+    int stars = p->wanted_level;
+    if (!e->esc_started || stars != e->base_stars) {
+        e->esc_started = 1;
+        e->base_stars = e->tier = (uint8_t)stars;
+        e->step_ms = 0;
+        e->raise_attempts = 0;
+        e->last_esc_ms = now;
+        return;
+    }
+    uint32_t dt = now - e->last_esc_ms;
+    e->last_esc_ms = now;
+    if (dt > 2000U) dt = 2000U;
+    uint32_t credit = visible ? dt : (dt * 35U) / 100U;
+    if (!credit) return;
+
+    const uint32_t steps[4] = {
+        cfg->pursuit_step12_sec, cfg->pursuit_step23_sec,
+        cfg->pursuit_step34_sec, cfg->pursuit_step45_sec
+    };
+    uint32_t sec = steps[stars - 1];
+    if (!sec) return;
+    if (UINT32_MAX - e->step_ms >= credit) e->step_ms += credit;
+
+    int target_stars = (e->step_ms >= sec * 1000U) ? (stars + 1) : stars;
+    if (target_stars <= stars) return;
+
+    int first_raise = target_stars > e->tier;
+    if (first_raise) {
+        e->tier = (uint8_t)target_stars;
+        e->raise_attempts = 0;
+    }
+    int retry = !first_raise && e->raise_attempts > 0 &&
+                e->raise_attempts < PURSUIT_RAISE_ATTEMPTS &&
+                now - e->last_raise_ms >= 4000U;
+    if (!first_raise && !retry) return;
+
+    void *ptr = resolve_driver(ctx, p->ref, p->slot);
+    if (!ptr) return;
+    void *c4a = peo_get_c4a(p->slot);
+    if (!peo_c4a_owned_by(c4a, ptr) || peo_c4a_get_incident_id(c4a) != p->incident_id) return;
+    int cur = peo_c4a_get_wanted_level(c4a);
+    if (cur < 1 || cur >= target_stars) return;
+
+    e->last_raise_ms = now;
+    ++e->raise_attempts;
+    peo_raise_wanted(ptr, target_stars);
+    peo_logf("[PursuitDispatch] 随案时长自动升星 slot=0x%X id=0x%X %d->%d step=%ums attempt=%u",
+             p->slot, p->incident_id, cur, target_stars, e->step_ms, (unsigned)e->raise_attempts);
+    if (first_raise && cfg->pursuit_dispatch_tier && cfg->vcpd_max_reinforce &&
+        !ctx->player_wanted_level && visible) {
+        peo_law_pursuit_dispatch(ctx, p->ref, peo_ent_coords(p->ref), p->incident_id, 0);
+    }
+}
+
+/* 辅助模式下同步强化逃犯驾车/徒步逃逸、卡车脱困、弃车逃生与案件时长自动升星，不改动模式 1..3。 */
 static void maintain_assisted_escape(const PeoFrameCtx *ctx, const PeoConfig *cfg,
                                      const PeoPedSnap *p) {
     if (p->wanted_level < cfg->pursuit_min_stars || peo_is_gang_member_slot(p->slot) ||
@@ -680,19 +801,22 @@ static void maintain_assisted_escape(const PeoFrameCtx *ctx, const PeoConfig *cf
         peo_ent_is_dead(p->ref) || peo_ped_is_fatally_injured(p->ref) ||
         peo_ped_is_cuffed(p->ref) || peo_ped_is_being_arrested(p->ref) ||
         peo_ped_incapacitated(ctx, p->ref) || peo_ped_down_recovery(ctx, p->ref) ||
-        peo_ped_is_stunned(p->ref) || peo_ped_is_ragdoll(p->ref) ||
-        !peo_law_police_sight(ctx, p->ref, p->incident_id)) return;
+        peo_ped_is_stunned(p->ref) || peo_ped_is_ragdoll(p->ref)) return;
+    AssistedEscape *e = assisted_escape_slot(p, ctx->now_ms);
+    if (!e) return;
+    e->sampled_ms = ctx->now_ms;
+    int visible = peo_law_police_sight(ctx, p->ref, p->incident_id);
+    /* 只要案件仍在推进，即使短暂失联也按衰减权重累计案件时长推进自动升星 */
+    advance_assisted_escalation(ctx, cfg, p, e, visible);
+    if (!cfg->pursuit_escape_task || !visible) return;
     PeoEntityRef vehicle = {0};
     if (peo_ped_is_in_any_vehicle(p->ref)) {
         vehicle = peo_ped_get_vehicle(p->ref);
         if (driver_state(p->ref, vehicle) != DRIVER_CONFIRMED) return;
     } else if (p->in_vehicle) return;
-    AssistedEscape *e = assisted_escape_slot(p, ctx->now_ms);
-    if (!e) return;
-    e->sampled_ms = ctx->now_ms;
     if (peo_ref_valid(vehicle)) {
         int active_veh = peo_ref_equal(e->escape_vehicle, vehicle) ||
-                         p->wanted_level >= 2 || pursuit_moving(cfg, p->ref, vehicle);
+                         p->wanted_level >= 1 || pursuit_moving(cfg, p->ref, vehicle);
         if (!active_veh) return;
     } else {
         int bailed = e->aux.bailed_from_car && ctx->now_ms - e->aux.bail_ms < 20000U;
@@ -713,8 +837,7 @@ static void observe_native_pursuits(const PeoFrameCtx *ctx, const PeoConfig *cfg
     int assist = cfg->pursuit_response_mode == PEO_RESPONSE_ASSISTED &&
                  cfg->law_dynamic_backup && cfg->vcpd_max_reinforce && !ctx->player_wanted_level &&
                  (!g_assist_tried || ctx->now_ms - g_assist_attempt >= 1000U);
-    int escape_assist = cfg->pursuit_response_mode == PEO_RESPONSE_ASSISTED &&
-                        cfg->pursuit_escape_task;
+    int escape_assist = cfg->pursuit_response_mode == PEO_RESPONSE_ASSISTED;
     unsigned start = g_assist_cursor % n;
     for (unsigned i = 0; i < n; ++i) {
         unsigned k = (start + i) % n;

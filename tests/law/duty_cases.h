@@ -96,17 +96,19 @@ static void duty_concurrent_cases(void) {
     assert(peo_law_submit_officer(&frame, b->ref, b->pos, PEO_CRIME_CARJACK, 2, 0));
     duty_start();
     int32_t *v = duty_model();
-    assert(v[PH_DUTY_COUNT] == 2 && !v[PH_DUTY_SELECTED]);
+    /* 免接单直派模式：已有已立案案件 a 时自动绑定首条可受理案件为主案 */
     int first = v[PH_DUTY_AT(0, DUTY_TOKEN)], second = v[PH_DUTY_AT(1, DUTY_TOKEN)];
+    assert(v[PH_DUTY_COUNT] == 2 && v[PH_DUTY_SELECTED] == first);
     assert(first > 0 && second > 0 && first != second);
     assert(v[PH_DUTY_AT(1, DUTY_STATE)] == DUTY_PENDING && v[PH_DUTY_AT(1, DUTY_KIND)] == 4);
     assert(!mod_duty_command(&frame, PH_DUTY_FOCUS, second));
-    assert(!report_notices);
+    assert(report_notices <= 1);
+    unsigned before_notices = report_notices;
     page.cfg.crime_notify_detail = 1;
     wanted(3, 2, 703);
     peo_law_frame_begin(&frame);
     assert(duty_model()[PH_DUTY_AT(1, DUTY_TOKEN)] == second);
-    assert(report_notices == 1 && strstr(last_report_notice, "劫车") && strstr(last_report_notice, "北 30米"));
+    assert(report_notices == before_notices + 1 && strstr(last_report_notice, "劫车") && strstr(last_report_notice, "北 30米"));
     assert(mod_duty_command(&frame, PH_DUTY_FOCUS, second));
     assert(duty_model()[PH_DUTY_AT(0, DUTY_TOKEN)] == second && v[PH_DUTY_SELECTED] == second);
     assert(!mod_duty_command(&frame, PH_DUTY_LEAVE, first));
@@ -121,7 +123,7 @@ static void duty_concurrent_cases(void) {
     peo_law_frame_begin(&frame);
     assert(duty_model()[PH_DUTY_AT(0, DUTY_STATE)] == DUTY_VISIBLE);
     assert(v[PH_DUTY_AT(0, DUTY_METERS)] == 50 && v[PH_DUTY_AT(0, DUTY_BEARING)] == 7);
-    assert(report_notices == 1);
+    assert(report_notices == before_notices + 1);
     entities[1].occluded = 2;
     a->pos = (PeoVec3){200, 0, 0};
     frame.now_ms += LAW_REINFORCE_GAP_MS;
@@ -129,7 +131,7 @@ static void duty_concurrent_cases(void) {
     assert(duty_model()[PH_DUTY_AT(0, DUTY_STATE)] == DUTY_SEARCH);
     assert(mod_duty_backup_status(&frame, DUTY_BACKUP_POLICE) == DUTY_BACKUP_UNAVAILABLE);
     assert(v[PH_DUTY_AGE] == LAW_REINFORCE_GAP_MS / 1000U);
-    assert(report_notices == 2 && strstr(last_report_notice, "最后目击") && strstr(last_report_notice, "西北 50米"));
+    assert(report_notices == before_notices + 2 && strstr(last_report_notice, "最后目击") && strstr(last_report_notice, "西北 50米"));
     assert(v[PH_DUTY_AT(0, DUTY_METERS)] == 50 && v[PH_DUTY_AT(0, DUTY_BEARING)] == 7);
     assert(!mod_duty_command(&frame, PH_DUTY_BACKUP, first));
     entities[1].occluded = 0;
@@ -152,6 +154,9 @@ static void duty_concurrent_cases(void) {
     assert(duty_model()[PH_DUTY_AT(0, DUTY_STATE)] == DUTY_CUSTODY);
     assert(!mod_duty_command(&frame, PH_DUTY_BACKUP, first));
     assert(mod_duty_command(&frame, PH_DUTY_LEAVE, first));
+    /* 离开当前主案后，调度会免接单直派下一条未派发过的活跃案 second */
+    assert(duty_model()[PH_DUTY_SELECTED] == second && v[PH_DUTY_COUNT] == 2);
+    assert(mod_duty_command(&frame, PH_DUTY_LEAVE, second));
     assert(!duty_model()[PH_DUTY_SELECTED] && v[PH_DUTY_COUNT] == 2);
     assert(mod_duty_command(&frame, PH_DUTY_SET, v[PH_DUTY_KEY]));
     assert(!duty_model()[PH_DUTY_COUNT] && !v[PH_DUTY_AT(0, DUTY_TOKEN)]);
@@ -167,7 +172,7 @@ static void duty_stale_controls(void) {
         PeoPedSnap *p = report_case(3);
         duty_start();
         int id = duty_model()[PH_DUTY_AT(0, DUTY_TOKEN)];
-        assert(mod_duty_command(&frame, PH_DUTY_FOCUS, id));
+        assert(page.tel.phone.value[PH_DUTY_SELECTED] == id);
         LawCase *original = find_case(p->ref);
         switch (i) {
             case 0: ++p->ref.hi; break;
@@ -189,8 +194,10 @@ static void duty_stale_controls(void) {
         }
         assert(!mod_duty_command(&frame, PH_DUTY_FOCUS, id));
         assert(!mod_duty_command(&frame, PH_DUTY_BACKUP, id));
-        assert(!duty_model()[PH_DUTY_SELECTED]);
-        assert(duty_model()[PH_DUTY_AT(0, DUTY_TOKEN)] != id);
+        int32_t *v = duty_model();
+        assert(v[PH_DUTY_SELECTED] != id && v[PH_DUTY_AT(0, DUTY_TOKEN)] != id);
+        if (i == 3 || i == 4) assert(v[PH_DUTY_SELECTED] == v[PH_DUTY_AT(0, DUTY_TOKEN)] && v[PH_DUTY_SELECTED] > 0);
+        else assert(!v[PH_DUTY_SELECTED]);
         assert(reports == 1 && dispatches[2] == 1 && !tasks && !clears);
     }
     puts("PASS stale duty buttons rejected after generation, component, slot, report, incident or stream changes");
@@ -202,7 +209,8 @@ static void duty_response_status(void) {
     duty_start();
     int at = PH_DUTY_AT(0, DUTY_SUPPORT);
     assert(duty_model()[at] == DUTY_INITIAL); /* a passing police officer */
-    assert(mod_duty_command(&frame, PH_DUTY_FOCUS, duty_model()[PH_DUTY_AT(0, DUTY_TOKEN)]));
+    assert(page.tel.phone.value[PH_DUTY_SELECTED] == page.tel.phone.value[PH_DUTY_AT(0, DUTY_TOKEN)]);
+    unsigned before_notices = report_notices;
     report_chinese = 0;
     cop->incident_id = 711;
     assert(duty_model()[at] == DUTY_INITIAL);
@@ -217,17 +225,17 @@ static void duty_response_status(void) {
     cop->pos.y = 155;
     frame.now_ms += 800;
     assert(duty_model()[at] == DUTY_APPROACHING);
-    assert(report_notices == 1 && strstr(last_report_notice, "Backup en route"));
+    assert(report_notices == before_notices + 1 && strstr(last_report_notice, "Backup en route"));
     cop->pos.y = 61;
     assert(duty_model()[at] == DUTY_ARRIVED);
-    assert(report_notices == 1); /* do not repeat HUD updates inside the cooldown */
+    assert(report_notices == before_notices + 1); /* do not repeat HUD updates inside the cooldown */
     cop->is_dead = 1;
     frame.now_ms += 3000;
     assert(duty_model()[at] == DUTY_LOST);
     frame.now_ms += 5000;
     page.cfg.crime_notify = 0;
     cop->is_dead = 0;
-    assert(duty_model()[at] == DUTY_ARRIVED && report_notices == 1);
+    assert(duty_model()[at] == DUTY_ARRIVED && report_notices == before_notices + 1);
     assert(dispatches[2] == 1 && !tasks);
     puts("PASS backup tracks a responding pair, not passing police or suspect motion");
 }
@@ -242,25 +250,20 @@ static void duty_booking_and_discipline(void) {
     PeoPedSnap *p = report_case(3);
     page.career.reputation = 80;
     int32_t *v = duty_model();
-    assert(v[PH_DUTY_REASON] == DUTY_STATION && v[PH_DUTY_POST] > 0);
-    assert(!mod_duty_command(&frame, PH_DUTY_SET, v[PH_DUTY_KEY]));
+    /* 取消警局 30 米限制：任意位置均可直接切换警员或特警上岗 */
+    assert(v[PH_DUTY_REASON] == DUTY_OK && v[PH_DUTY_POST] > 0);
     frame.player_pos = (PeoVec3){-1258.06f,-1411.74f,5.77f};
     frame.player_pos.x += 30.1f;
-    assert(duty_model()[PH_DUTY_REASON] == DUTY_STATION);
+    assert(duty_model()[PH_DUTY_REASON] == DUTY_OK);
     frame.player_pos.x -= .2f;
     assert(duty_model()[PH_DUTY_REASON] == DUTY_OK && v[PH_DUTY_POST] == 6);
     assert(mod_duty_command(&frame, PH_DUTY_SWAT, v[PH_DUTY_KEY]));
     frame.player_pos = (PeoVec3){0};
-    assert(duty_model()[PH_DUTY_ROLE] == DUTY_ROLE_SWAT && !v[PH_DUTY_OFFER]);
-    frame.now_ms += 26000U;
-    int token = duty_model()[PH_DUTY_OFFER];
-    assert(token && v[PH_DUTY_SECONDS] == 20);
-    frame.now_ms += 20000U;
-    assert(!mod_duty_command(&frame, PH_DUTY_ACCEPT, token));
-    assert(!duty_model()[PH_DUTY_OFFER] && !v[PH_DUTY_TAKEN] && peo_law_case_owned(p->ref, 702));
-    /* A timed out invite can still be taken manually. No double pay on repeated polls. */
-    assert(mod_duty_command(&frame, PH_DUTY_FOCUS, token));
-    assert(duty_model()[PH_DUTY_TAKEN] == 1);
+    /* 免接单直派：SWAT 上岗后直接绑定已立案的 3 星高危案件 */
+    int token = duty_model()[PH_DUTY_SELECTED];
+    assert(v[PH_DUTY_ROLE] == DUTY_ROLE_SWAT && !v[PH_DUTY_OFFER] && token &&
+           token == v[PH_DUTY_AT(0, DUTY_TOKEN)] && v[PH_DUTY_TAKEN] == 1);
+    assert(peo_law_case_owned(p->ref, 702));
     entities[2].on_screen = entities[2].shooting = entities[1].shooting = 1;
     peo_law_frame_begin(&frame);
     mod_duty_update(&frame);
@@ -292,16 +295,17 @@ static void duty_inquiry_flow(void) {
     simulated_callout = (PeoCalloutInfo){.serial=33,.stage=2,.noticed=1,.id=CO_STOLEN,
         .target=actor->ref,.slot=actor->slot,.last_seen=actor->pos,.seen_ms=frame.now_ms};
     int32_t *m=duty_model();
-    int offered=m[PH_DUTY_OFFER];
-    assert(offered && m[PH_CALLOUT_ID]==CO_STOLEN && !simulated_callout.accepted);
+    /* 免接单直派：核查目标立即自动成为主案并同步接受该 callout */
+    int auto_tok=m[PH_DUTY_SELECTED];
+    assert(auto_tok && !m[PH_DUTY_OFFER] && m[PH_CALLOUT_ID]==CO_STOLEN && simulated_callout.accepted);
     peo_law_frame_begin(&frame);
     assert(peo_law_submit_officer(&frame,actor->ref,actor->pos,PEO_CRIME_CARJACK,2,0));
     assert(duty_model()[PH_DUTY_AT(0,DUTY_STATE)]==DUTY_PENDING);
-    assert(!m[PH_DUTY_OFFER] && m[PH_DUTY_AT(0,DUTY_TOKEN)]==offered);
+    assert(m[PH_DUTY_SELECTED]==auto_tok && m[PH_DUTY_AT(0,DUTY_TOKEN)]==auto_tok);
     wanted(2,2,702);
     peo_law_frame_begin(&frame);
-    assert(duty_model()[PH_DUTY_OFFER]==offered);
-    assert(mod_duty_command(&frame,PH_DUTY_DECLINE,offered) && simulated_callout.declined);
+    assert(duty_model()[PH_DUTY_SELECTED]==auto_tok);
+    assert(mod_duty_command(&frame,PH_DUTY_LEAVE,auto_tok) && simulated_callout.declined);
     int count=frame.ped_count;
     frame.ped_count=0;
     assert(!duty_model()[PH_DUTY_COUNT]);
@@ -309,10 +313,10 @@ static void duty_inquiry_flow(void) {
     frame.now_ms+=60000;
     assert(!duty_model()[PH_DUTY_OFFER] && m[PH_DUTY_COUNT]==1);
     int fresh=m[PH_DUTY_AT(0,DUTY_TOKEN)];
-    assert(fresh!=offered && !mod_duty_command(&frame,PH_DUTY_ACCEPT,offered));
+    assert(fresh!=auto_tok && !mod_duty_command(&frame,PH_DUTY_FOCUS,auto_tok));
     assert(mod_duty_command(&frame,PH_DUTY_FOCUS,fresh) && simulated_callout.accepted);
     assert(peo_law_case_owned(actor->ref,702) && reports==1);
-    puts("PASS binding gap keeps the offer, a declined event survives token turnover and remains selectable");
+    puts("PASS auto-dispatched inquiry keeps token across binding, left event stays re-selectable");
     reset();
     duty_start();
     PeoPedSnap *p = entities[2].p;
@@ -322,8 +326,7 @@ static void duty_inquiry_flow(void) {
     int32_t *v = duty_model();
     int token = v[PH_DUTY_AT(0,DUTY_TOKEN)];
     assert(v[PH_DUTY_COUNT] == 1 && token && !v[PH_DUTY_AT(0,DUTY_STARS)] &&
-           v[PH_DUTY_AT(0,DUTY_STATE)] == DUTY_INQUIRY && v[PH_DUTY_OFFER] == token);
-    assert(mod_duty_command(&frame, PH_DUTY_ACCEPT, token));
+           v[PH_DUTY_AT(0,DUTY_STATE)] == DUTY_INQUIRY && v[PH_DUTY_SELECTED] == token);
     assert(!mod_duty_command(&frame, PH_DUTY_BACKUP, token));
     tick(100);
     assert(!reports && !dispatches[2] && !pending_count && !peo_law_has_open_cases());
@@ -343,9 +346,8 @@ static void duty_inquiry_flow(void) {
     reset();
     duty_start();
     simulated_callout = (PeoCalloutInfo){.serial=41, .id=CO_ACCIDENT, .site=1, .stage=2, .noticed=1};
-    token = duty_model()[PH_DUTY_OFFER];
-    assert(token && v[PH_DUTY_EVENT] == 4 && mod_duty_command(&frame, PH_DUTY_ACCEPT, token));
-    assert(duty_model()[PH_DUTY_EVENT_ACTIVE] == token && !v[PH_DUTY_RESOLVED]);
+    token = duty_model()[PH_DUTY_EVENT_ACTIVE];
+    assert(token && !v[PH_DUTY_OFFER] && v[PH_DUTY_EVENT] == 4 && simulated_callout.accepted && !v[PH_DUTY_RESOLVED]);
     simulated_callout.resolved = 1;
     v[PH_DUTY_SELECTED] = 93;
     v[PH_DUTY_FIELD] = DUTY_F_TRANSFER;
@@ -358,13 +360,17 @@ static void duty_inquiry_flow(void) {
 }
 
 static void duty_scene_defense(void) {
-    PeoPedSnap *p = report_case(3);
+    reset();
+    peo_law_frame_begin(&frame);
     duty_start();
+    PeoPedSnap *p = entities[2].p;
     simulated_callout = (PeoCalloutInfo){.id=CO_BANK_ALERT,.serial=401,.site=1,.stage=2,
                                          .target=p->ref,.noticed=1};
-    int token=duty_model()[PH_DUTY_OFFER];
-    assert(token && mod_duty_command(&frame,PH_DUTY_ACCEPT,token));
-    assert(duty_board_active() && simulated_callout.accepted);
+    int token=duty_model()[PH_DUTY_EVENT_ACTIVE];
+    assert(token && duty_board_active() && simulated_callout.accepted);
+    assert(peo_law_report(&frame, p->ref, p->pos, 123, 3, 0));
+    wanted(2, 3, 702);
+    frame.active_incidents = 1;
     entities[2].on_screen = entities[2].shooting = entities[1].shooting = 1;
     peo_law_frame_begin(&frame);
     mod_duty_update(&frame);
@@ -379,7 +385,7 @@ static void duty_scene_defense(void) {
     mod_duty_update(&frame);
     peo_law_update_player_shield(&frame);
     assert(!peo_ref_valid(frame.duty_threat) && shield_ignore && shield_action);
-    puts("PASS accepted shootout, task-free on-scene defense, loss of sight");
+    puts("PASS auto-dispatched shootout, task-free on-scene defense, loss of sight");
 }
 
 static void duty_account_and_receipts(void) {

@@ -70,10 +70,8 @@ static void dp_count(const char *label, int count) {
 }
 
 static const char *dp_reason(const int32_t *v, int en) {
-    if (v[PH_DUTY_DRESS]>=4) return DP("正在还原服装","Restoring clothes");
     switch (v[PH_DUTY_REASON]) {
-        case DUTY_OK: return DP("在警局签到上岗","Sign in at the station");
-        case DUTY_STATION: return DP("请先到警局 30 米内签到","Move within 30 m of a station");
+        case DUTY_OK: return DP("任意地点切换真实警员上岗","Switch to a real officer anywhere");
         case DUTY_WANTED: case DUTY_PLAYER_CASE: return DP("玩家处于通缉中","Wanted");
         case DUTY_GANG: return DP("请先结束帮派订单","Finish gang order first");
         case DUTY_CALL: return DP("请先结束通话","End the call first");
@@ -96,20 +94,16 @@ static void dp_home(const int32_t *v, int en) {
     int key = v[PH_DUTY_KEY], active = v[PH_DUTY_ACTIVE];
     DP_COPY(d->title,DP("警员执勤","Police duty"));
     if (!active) {
-        int agency = v[PH_DUTY_AGENCY], uniform = v[PH_DUTY_UNIFORM];
+        int agency = v[PH_DUTY_AGENCY];
         DP_COPY(d->subtitle,dp_reason(v,en));
-        dp_help(DP("左右切换，配车在上岗后领取","Change with ← → / Collect car on duty"));
-        DP_COPY(dp.group,DP("签到信息","SIGN IN"));
-        dp_station(v,en);
-        DP_COPY(dp.group,DP("人员与配车","ASSIGNMENT"));
+        dp_help(DP("上岗后通过高空镜头接管真实警员并自动听从调度","Switch to a real officer with automatic dispatch"));
+        DP_COPY(dp.group,DP("警员上岗","DEPLOY"));
         dp_line(DP("执法单位","Agency"),peo_duty_agency_code(agency),DP_CHOOSE,PH_DUTY_AGENCY,agency,!key);
-        dp_line(DP("制服","Uniform"),uniform==2 ? DP("便衣","Own clothes") : uniform==0 ?
-                DP("巡逻制服","Patrol") : agency ? DP("水警制服","Marine") : DP("摩巡制服","Motor"),
-                DP_CHOOSE,PH_DUTY_UNIFORM,uniform,!key);
         dp_line(DP("警种","Role"),dp.role==DUTY_ROLE_SWAT ? "SWAT" : DP("巡警","Patrol"),DP_ROLE,0,0,0);
-        dp_line(DP("配车","Vehicle"),dp_shift_car_name(dp.car,en),DP_PLAN,0,0,0);
-        dp_cmd(DP("签到上岗","Sign in"),"",dp.role==DUTY_ROLE_SWAT ? PH_DUTY_SWAT : PH_DUTY_SET,key,
-               v[PH_DUTY_REASON]!=DUTY_OK || v[PH_DUTY_DRESS]>=4);
+        dp_cmd(DP("切换警员上岗","Deploy as officer"),"",dp.role==DUTY_ROLE_SWAT ? PH_DUTY_SWAT : PH_DUTY_SET,key,
+               v[PH_DUTY_REASON]!=DUTY_OK);
+        DP_COPY(dp.group,DP("警局参考","NEAREST STATION"));
+        dp_station(v,en);
     } else {
         DP_FMT(d->subtitle,"%s   /   %s", d->identity, dp_stage(v[PH_DUTY_FIELD],en));
         DP_COPY(dp.group,DP("当前执勤","OPERATIONS"));
@@ -188,7 +182,9 @@ static void dp_field(const int32_t *v, int en) {
         dp_page(DP("盘查与处罚","Checks and citations"),DP_CHECKS);
         dp_cmd(DP("命令投降","Order surrender"),"",PH_DUTY_SURRENDER,token,!stop && phase!=DUTY_F_STOPPED);
         DP_COPY(dp.group,DP("拘捕与押送","CUSTODY"));
-        dp_cmd(DP("上铐拘捕","Cuff suspect"),"",PH_DUTY_CUFF,token,phase!=DUTY_F_HANDS_UP || inquiry);
+        int can_cuff = !inquiry && (phase==DUTY_F_HANDS_UP || phase==DUTY_F_STOPPED ||
+                                    (reachable && (phase==DUTY_F_IDLE || phase==DUTY_F_RESIST)));
+        dp_cmd(DP("上铐拘捕","Cuff suspect"),"",PH_DUTY_CUFF,token,!can_cuff);
         dp_cmd(DP("押送嫌疑人","Escort suspect"),"",PH_DUTY_ESCORT,token,phase!=DUTY_F_CUFFED);
         dp_cmd(DP("移交嫌疑人","Hand over"),"",PH_DUTY_HANDOVER,token,!handoff);
         dp_cmd(DP("移交并下岗","Hand over and sign out"),"",PH_DUTY_RELIEVE,token,!handoff);

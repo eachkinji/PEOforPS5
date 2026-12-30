@@ -352,9 +352,56 @@ void peo_law_clear(const PeoFrameCtx *ctx, PeoEntityRef r) {
     m.closed = 1;
     if (!m.slow_clear) STARS = 0;
 }
+#include "arrest_scene.h"
+static struct {
+    int allow, active, applied, starts, cancels, consumes, last_player, last_prone;
+    ArrestSceneState state;
+} mock_scene;
+
+int arrest_scene_start(PeoEntityRef officer, PeoEntityRef suspect,
+                       int is_player, int prone, uint32_t now_ms) {
+    (void)officer; (void)suspect; (void)now_ms;
+    if (!mock_scene.allow) return 0;
+    ++mock_scene.starts;
+    mock_scene.active = 1;
+    mock_scene.applied = 0;
+    mock_scene.last_player = is_player;
+    mock_scene.last_prone = prone;
+    mock_scene.state = ARREST_SCENE_ACTIVE;
+    return 1;
+}
+ArrestSceneState arrest_scene_state(PeoEntityRef suspect) {
+    (void)suspect;
+    return mock_scene.active ? mock_scene.state : ARREST_SCENE_NONE;
+}
+int arrest_scene_cuffs_applied(PeoEntityRef suspect) {
+    (void)suspect;
+    return mock_scene.applied;
+}
+int arrest_scene_busy(PeoEntityRef ped) {
+    (void)ped;
+    return mock_scene.active && mock_scene.state == ARREST_SCENE_ACTIVE;
+}
+void arrest_scene_cancel(PeoEntityRef ped) {
+    (void)ped;
+    if (mock_scene.active) {
+        ++mock_scene.cancels;
+        mock_scene.active = 0;
+        mock_scene.state = ARREST_SCENE_NONE;
+    }
+}
+void arrest_scene_consume(PeoEntityRef suspect) {
+    (void)suspect;
+    if (mock_scene.active) {
+        ++mock_scene.consumes;
+        mock_scene.active = 0;
+        mock_scene.state = ARREST_SCENE_NONE;
+    }
+}
 #include "mod_arrest.c"
 
 static void reset(void) {
+    memset(&mock_scene, 0, sizeof(mock_scene));
     memset(&m, 0, sizeof(m));
     memset(&ctrl, 0, sizeof(ctrl));
     memset(&frame, 0, sizeof(frame));
@@ -1456,10 +1503,41 @@ static void test_delayed_case_in_full_scan(void) {
     puts("PASS scan saturation, late case, stale generation and repeated shutdown");
 }
 
+static void test_arrest_scene_integration(void) {
+    /* 1. 站立抓捕未配对时启动原版双人上铐动画，完成戴铐后直接进入押送找车 */
+    reset();
+    mock_scene.allow = 1;
+    tick(0);
+    assert(mod_arrest_active_count() == 1);
+    for (int i = 0; i < 20 && !mock_scene.starts; ++i) tick(200);
+    assert(mock_scene.starts == 1 && !mock_scene.last_player && !mock_scene.last_prone);
+    assert(g_sessions[0].scene_active && g_sessions[0].stage == ARR_CUFFING);
+    mock_scene.applied = 1;
+    m.cuffed = 1;
+    mock_scene.state = ARREST_SCENE_DONE;
+    tick(200);
+    assert(!g_sessions[0].scene_active && mock_scene.consumes == 1);
+    assert(g_sessions[0].stage >= ARR_FIND_CRUISER && g_sessions[0].cuffs_confirmed);
+
+    /* 2. 电击倒地且已尝试唤醒仍未起身时，启动倒地跪压上铐，且会话中断会强制取消防粘死 */
+    reset();
+    mock_scene.allow = 1;
+    m.stunned = 1;
+    m.pos[COP].x = 1.6f;
+    tick(0);
+    assert(mod_arrest_active_count() == 1);
+    for (int i = 0; i < 10 && !mock_scene.starts; ++i) tick(200);
+    assert(m.wakes >= 1 && mock_scene.starts == 1 && mock_scene.last_prone == 1 && g_sessions[0].scene_active);
+    mod_arrest_shutdown(&frame);
+    assert(mock_scene.cancels == 1 && !mod_arrest_active_count());
+    puts("PASS arrest scene standing/prone integration and safe cancel");
+}
+
 #include "parity_cases.h"
 #include "native_custody_cases.h"
 
 int main(void) {
+    test_arrest_scene_integration();
     test_native_two_star_escort();
     test_native_escort_filters();
     test_preboarding_recovery();

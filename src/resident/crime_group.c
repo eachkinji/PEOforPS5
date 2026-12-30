@@ -299,6 +299,7 @@ void crime_group_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
         if (g_group.scanned) crime_group_reset();
         return;
     }
+    if (ctx->duty_handoff && peo_ref_valid(g_group.player)) g_group.player = ctx->player_ref;
     if (!peo_ref_equal(ctx->player_ref, g_group.player)) {
         crime_group_reset();
         g_group.player = ctx->player_ref;

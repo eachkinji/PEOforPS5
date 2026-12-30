@@ -7,6 +7,7 @@ void duty_fleet_reset(const PeoFrameCtx *ctx);
 void duty_fleet_plan(const PeoFrameCtx *ctx, int car);
 void duty_fleet_update(const PeoFrameCtx *ctx, int role, PeoEntityRef suspect);
 void duty_fleet_refs(PeoFrameCtx *ctx);
+void duty_fleet_adopt_or_request_partner(const PeoFrameCtx *ctx, int role);
 int duty_fleet_command(const PeoFrameCtx *ctx, int field, int role);
 int duty_fleet_car(void);
 int duty_fleet_buddy(void);

@@ -46,6 +46,9 @@ int peo_snprintf(char *buf, size_t n, const char *fmt, ...) {
 }
 void mod_duty_update(PeoFrameCtx *ctx) { ctx->player_on_duty = 0; }
 void mod_duty_reset(const PeoFrameCtx *ctx) {}
+int mod_duty_switching(void) { return 0; }
+uint32_t mod_duty_officer_seq(void) { return 0; }
+void mod_hud_gfx_set_duty_takeover(int switching, uint32_t seq) { (void)switching; (void)seq; }
 void mod_duty_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) {
     out->value[PH_DUTY_ACTIVE] = ctx->player_on_duty;
     out->value[PH_DUTY_AGENCY] = duty_agency;
@@ -238,6 +241,9 @@ int pursuit_roadblock_active(void) { return 0; }
 void duty_music_init(void) {}
 void duty_music_invalidate(void) {}
 void duty_music_shutdown(void) {}
+void arrest_scene_init(void) {}
+void arrest_scene_shutdown(void) {}
+void arrest_scene_tick(uint32_t now_ms) { (void)now_ms; }
 void duty_music_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
     assert(page.tel.script_stage == PEO_STAGE_DUTY);
 }

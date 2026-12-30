@@ -69,8 +69,10 @@ typedef struct HudVisualState {
     uint8_t  fpv_distance;
     int8_t   fpv_height;
     uint8_t  bodycam_mode, bodycam_vehicle, badge;
-    uint8_t  duty, duty_badge;
+    uint8_t  duty, duty_badge, duty_switching, duty_en;
+    uint32_t duty_officer_seq;
     char id_line[32], route_line[32];
+    char duty_unit[44], duty_status[56], duty_target[64];
     uint16_t bodycam_index, bodycam_count;
     uint32_t bodycam_source, bodycam_seconds;
     PeoBodycamInfo bodycam;
@@ -381,9 +383,9 @@ static void atlas_retire(HudAtlasSlot *sheet, const uint8_t *dds) {
 #include "hud_asset_cache.h"
 #include "hud_frame_budget.h"
 #include "hud_bodycam.h"
-#include "hud_duty.h"
 #include "hud_dispatch.h"
 #include "hud_radio.h"
+#include "hud_duty.h"
 
 static int atlas_ensure_ready(uint32_t now_ms) {
     return hud_sheet_ready(&g_atlas, PEO_HUD_ATLAS_NAME, PEO_ASSET_HUD, now_ms);
@@ -449,6 +451,9 @@ void mod_hud_gfx_invalidate(void) {
     mod_hud_gfx_set_fpv(PEO_HUD_FPV_NONE, 0, 0);
     mod_hud_gfx_set_bodycam(PEO_HUD_BODYCAM_NONE, 0, 0, 0, 0, 0, (PeoBodycamInfo){0});
     g_vis.duty = 0;
+    g_vis.duty_switching = 0;
+    g_vis.duty_officer_seq = 0;
+    vr_set_duty_card(0, 0, 0, "", "", "");
 }
 
 void mod_hud_gfx_shutdown(void) {
@@ -627,7 +632,7 @@ static unsigned draw_fpv(unsigned remaining) {
 static unsigned draw_camera_overlay(unsigned remaining,uint32_t now) {
     if (g_vis.bodycam_mode) return g_camera_sheet.ready ? draw_bodycam(remaining,now) : remaining;
     if (g_vis.fpv_mode) return draw_fpv(remaining);
-    if (g_vis.duty && g_camera_sheet.ready) return draw_duty(remaining);
+    /* 最外层右下角执勤角标已移除，执勤信息统一显示在左上角无线电执勤卡中 */
     return remaining;
 }
 
@@ -683,17 +688,15 @@ void mod_hud_gfx_draw_frame(uint32_t now_ms) {
     int panel=dispatch_draw.active && !g_vis.bodycam_mode && !g_vis.fpv_mode &&
               !g_vis.call_state && !g_vis.scan_state && have_q;
     int menu=panel && dispatch_draw.open && dispatch_ready(dispatch_draw.menu.sheets,now_ms);
-    int patrol=panel && dispatch_ready(dispatch_draw.patrol.sheets,now_ms);
     int notice=panel && dispatch_ready(dispatch_draw.notice.sheets,now_ms);
     int detail=panel && dispatch_ready(dispatch_draw.detail.sheets,now_ms);
-    int traffic=panel && dispatch_ready(dispatch_draw.traffic.sheets,now_ms);
     int captions=have_q && !radio_hidden && radio_ready(now_ms);
     if (!captions) hud_pressure.active=0;
     if (have_q && radio_requested && !radio_hidden && !captions &&
         (!dispatch_sheets[0].ready || !dispatch_sheets[DUTY_SHEETS-1].ready))
         ++hud_frames.loading;
-    if ((g_vis.bodycam_mode || (g_vis.duty && !g_vis.fpv_mode)) && !g_vis.call_state && !g_vis.scan_state && have_q) {
-        unsigned badge = g_vis.bodycam_mode ? g_vis.badge : g_vis.duty_badge;
+    if (g_vis.bodycam_mode && !g_vis.call_state && !g_vis.scan_state && have_q) {
+        unsigned badge = g_vis.badge;
         /* Wait for the clock before loading a badge. Absence of a badge cannot block the clock. */
         if (hud_sheet_ready(&g_camera_sheet, PEO_RECORD_SHEET, PEO_ASSET_CAMERA, now_ms)
             && badge < 15U) {
@@ -744,20 +747,10 @@ void mod_hud_gfx_draw_frame(uint32_t now_ms) {
         unsigned voice=captions ? radio_primary_cost() : 0;
         unsigned intel_cost=captions ? radio_intel_cost() : 0;
         unsigned reserved=hud_radio_reserve(left,voice,intel_cost);
-        /* Keep duty traffic out of the Radio column, including fades. */
-        float offset=voice || intel_cost ? 460.f : 0.f;
         left-=reserved;
         if (notice && hud_extra_fits(HUD_NOTICE,now_ms,left,dispatch_draw.notice.count,1))
             dispatch_paint(&dispatch_draw.notice,&left);
-        int show_patrol=patrol && hud_extra_fits(HUD_PATROL,now_ms,left,dispatch_draw.patrol.count,1);
-        if (show_patrol && dispatch_paint(&dispatch_draw.patrol,&left)) {
-            unsigned i=g_vis.duty_badge;
-            if (i<15 && g_badge_sheet[i/4].ready && hud_extra_fits(HUD_PATROL_BADGE,now_ms,left,1,1)) {
-                record_sprite(&g_badge_sheet[i/4],480,87,56,56,(i%2)*128,((i/2)%2)*128,
-                              128,128,255,255,255,250);
-                --left;
-            }
-        } else if (!menu_expected && !dispatch_draw.visible && !(patrol && dispatch_draw.patrol.count)) {
+        if (!menu_expected && !dispatch_draw.visible) {
             unsigned before=left;
             left=draw_camera_overlay(left,now_ms);
             if (camera_expected) camera_items=before-left;
@@ -765,8 +758,6 @@ void mod_hud_gfx_draw_frame(uint32_t now_ms) {
         if (detail && !dispatch_draw.companion &&
             hud_extra_fits(HUD_DETAIL,now_ms,left,dispatch_draw.detail.count,1))
             dispatch_paint(&dispatch_draw.detail,&left);
-        if (traffic && hud_extra_fits(HUD_TRAFFIC,now_ms,left,dispatch_draw.traffic.count,1))
-            dispatch_paint_at(&dispatch_draw.traffic,&left,offset);
         left+=reserved;
         if (captions) {
             hud_frames.tight+=requested>left;

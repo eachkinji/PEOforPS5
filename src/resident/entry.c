@@ -18,6 +18,7 @@
 #include "pursuit_intercept.h"
 #include "pursuit_roadblock.h"
 #include "mod_arrest.h"
+#include "arrest_scene.h"
 #include "mod_gang_hit.h"
 #include "mod_interact_call.h"
 #include "mod_phone_ui.h"
@@ -242,6 +243,7 @@ static void refresh_phone_state(PeoControlPage *ctrl, const PeoFrameCtx *ctx) {
     if (valid) v[PH_ENGLISH] = !peo_language_chinese();
     mod_callouts_publish(ctx, &next);
     mod_duty_publish(ctx, &next);
+    mod_hud_gfx_set_duty_takeover(mod_duty_switching(), mod_duty_officer_seq());
     mod_hud_gfx_set_duty(&next);
     /* Reserved for 1.42.0 clients. Only the game scanner may play duty audio. */
     v[PH_DUTY_RADIO] = 0;
@@ -351,6 +353,7 @@ static void shutdown_all_modules(PeoControlPage *ctrl) {
         mod_hud_gfx_shutdown();
         mod_gang_hit_shutdown(&g_frame);
         mod_arrest_shutdown(&g_frame);
+        arrest_scene_shutdown();
         pursuit_roadblock_reset(&g_frame);
         pursuit_intercept_reset();
         mod_pursuit_shutdown(&g_frame);
@@ -391,14 +394,15 @@ static void tick_camera_and_hud(PeoControlPage *ctrl, uint32_t now_ms, int fresh
     peo_radio_display(ctrl, now_ms, g_frame.player_valid && !g_frame.mission_suspended);
     if (fresh_snapshot) {
         static uint32_t sampled;
-        if (radio_card_live && (!sampled || now_ms-sampled>=250U)) {
+        int want_card = radio_card_live || g_frame.player_on_duty;
+        if (want_card && (!sampled || now_ms-sampled>=250U)) {
             static PeoRadioCase snapshot;
             uint32_t previous=sampled && !snapshot.player_wanted ? snapshot.key : 0;
             radio_case_snapshot(&g_frame,&snapshot,previous);
             mod_hud_radio_case(&snapshot,now_ms);
             sampled=now_ms;
         }
-        if (!radio_card_live) sampled=0;
+        if (!want_card) sampled=0;
     }
     if (g_frame.player_valid && !g_frame.mission_suspended)
         mod_hud_gfx_draw_frame(now_ms);
@@ -451,6 +455,7 @@ void peo_on_script_tick(void) {
         pursuit_intercept_reset();
         pursuit_roadblock_init();
         mod_arrest_init();
+        arrest_scene_init();
         mod_gang_hit_init();
         mod_hud_gfx_init();
         mod_phone_audio_init();
@@ -500,6 +505,7 @@ void peo_on_script_tick(void) {
         if (peo_ref_valid(g_last_player)) g_world_lost = 1;
         mod_callouts_reset(&g_frame);
         mod_arrest_invalidate_snapshot();
+        arrest_scene_shutdown();
         mod_fpv_reset();
         mod_interact_invalidate();
         mod_hud_gfx_invalidate();
@@ -517,31 +523,45 @@ void peo_on_script_tick(void) {
 
     if (g_world_lost || (peo_ref_valid(g_last_player) &&
                          !peo_ref_equal(g_last_player, g_frame.player_ref))) {
-        dp_reset();
-        peo_law_release_player_shield(&g_frame);
-        mod_arrest_invalidate_snapshot();
-        mod_fpv_reset();
-        mod_phone_ui_suspend();
-        mod_interact_call_shutdown(&g_frame);
-        release_phone_audio();
-        duty_music_invalidate();
-        mod_hud_gfx_invalidate();
-        mod_phone_audio_init();
-        /* Shutdown cleared interaction state. A canceled handset CREATE may
-         * still finish within its original window for this same player. */
-        pursuit_roadblock_reset(&g_frame);
-        pursuit_intercept_reset();
-        mod_pursuit_shutdown(&g_frame);
-        mod_callouts_reset(&g_frame);
-        mod_npc_crime_shutdown(&g_frame);
-        mod_police_ai_shutdown(&g_frame);
-        mod_gang_hit_shutdown(&g_frame);
-        mod_arrest_shutdown(&g_frame);
-        mod_callvcpd_shutdown(&g_frame);
+        if (g_frame.duty_handoff && !g_world_lost) {
+            /* 执勤真实警员接管或阵亡换警：保留全场案件、追逐、路障与无线电面板 */
+            mod_fpv_reset();
+            mod_interact_call_shutdown(&g_frame);
+            peo_logf("[PEO] 执勤无缝换人续接完成 new_ref=%llX/%llX",
+                     (unsigned long long)g_frame.player_ref.lo,
+                     (unsigned long long)g_frame.player_ref.hi);
+        } else {
+            dp_reset();
+            peo_law_release_player_shield(&g_frame);
+            mod_arrest_invalidate_snapshot();
+            arrest_scene_shutdown();
+            mod_fpv_reset();
+            mod_phone_ui_suspend();
+            mod_interact_call_shutdown(&g_frame);
+            release_phone_audio();
+            duty_music_invalidate();
+            mod_hud_gfx_invalidate();
+            mod_phone_audio_init();
+            /* Shutdown cleared interaction state. A canceled handset CREATE may
+             * still finish within its original window for this same player. */
+            pursuit_roadblock_reset(&g_frame);
+            pursuit_intercept_reset();
+            mod_pursuit_shutdown(&g_frame);
+            mod_callouts_reset(&g_frame);
+            mod_npc_crime_shutdown(&g_frame);
+            mod_police_ai_shutdown(&g_frame);
+            mod_gang_hit_shutdown(&g_frame);
+            mod_arrest_shutdown(&g_frame);
+            arrest_scene_shutdown();
+            mod_callvcpd_shutdown(&g_frame);
+        }
         g_world_lost = 0;
     }
     g_last_player = g_frame.player_ref;
-    if (g_frame.mission_suspended) mod_arrest_invalidate_snapshot();
+    if (g_frame.mission_suspended) {
+        mod_arrest_invalidate_snapshot();
+        arrest_scene_shutdown();
+    }
 
     if (!g_world_logged) {
         g_world_logged = 1;
@@ -581,6 +601,7 @@ void peo_on_script_tick(void) {
     mod_gang_hit_tick(&g_frame);
     /* 先认领配对，避免同帧警察 AI 和追捕给同一人改派任务。 */
     ctrl->tel.script_stage = PEO_STAGE_ARREST;
+    arrest_scene_tick(g_frame.now_ms);
     if (first) peo_logf("[Startup] before-arrest");
     mod_arrest_tick(&g_frame);
     ctrl->tel.script_stage = PEO_STAGE_POLICE;

@@ -89,6 +89,8 @@ static void radio_case_snapshot(const PeoFrameCtx *ctx, PeoRadioCase *out,uint32
         g_radio_track.player = (PeoEntityRef){0};
         return;
     }
+    if (ctx->duty_handoff && peo_ref_valid(g_radio_track.player))
+        g_radio_track.player = ctx->player_ref;
     if (!peo_ref_equal(g_radio_track.player, ctx->player_ref)) {
         g_radio_track.count = 0;
         g_radio_track.player = ctx->player_ref;

@@ -274,6 +274,20 @@ static void mock_clear_damage(PeoEntityRef ref) {
 
 static int mock_hold_mode;
 static int32_t mock_gang_order_id;
+static int mock_max_wanted = 5, mock_police_ignore, mock_suppress_crime, mock_rel_affects_wanted = 1;
+void peo_player_set_max_wanted(int max_stars) { mock_max_wanted = max_stars; }
+void peo_ped_set_rel_group_affects_wanted(uint32_t g, int a) { (void)g; mock_rel_affects_wanted = a; }
+void peo_player_set_police_ignore(PeoEntityRef p, int ignore) { (void)p; mock_police_ignore = ignore; }
+void peo_player_suppress_crime_this_frame(PeoEntityRef p) { (void)p; ++mock_suppress_crime; }
+void peo_veh_set_influences_wanted(PeoEntityRef v, int inf) { (void)v; (void)inf; }
+float peo_veh_get_engine_health(PeoEntityRef v) { (void)v; return 1000.f; }
+void peo_task_flee_ped(PeoEntityRef p, PeoEntityRef t, int ft, int ms) { (void)p; (void)t; (void)ft; (void)ms; }
+void peo_veh_set_cheat_power(PeoEntityRef v, float m) { (void)v; (void)m; }
+void peo_veh_modify_top_speed(PeoEntityRef v, float pct) { (void)v; (void)pct; }
+void peo_ped_set_driver_ability(PeoEntityRef p, float v) { (void)p; (void)v; }
+void peo_ped_set_driver_aggr(PeoEntityRef p, float v) { (void)p; (void)v; }
+void peo_task_set_drive_cruise_speed(PeoEntityRef p, float s) { (void)p; (void)s; }
+void peo_task_set_drive_style(PeoEntityRef p, uint32_t st) { (void)p; (void)st; }
 int mod_gang_hit_is_hold_mode(void) { return mock_hold_mode; }
 int32_t mod_gang_hit_order_id(void) { return mock_gang_order_id; }
 int peo_ent_on_screen(PeoEntityRef ref) { return exists(ref) && !peo_ref_equal(ref, car) && entity(ref)->on_screen; }
@@ -1979,8 +1993,8 @@ static void test_owned_driver_activity(void) {
         tick(250);
         p->wanted_level = (uint8_t)entities[2].stars;
         assert(!clears && mod_pursuit_active_count() == 1);
-        if (ms < 100000U) assert(raises == initial_raises);
-        if (ms == 100000U) assert(raises == initial_raises + 1 && p->wanted_level == 3);
+        if (ms < 55000U) assert(raises == initial_raises);
+        if (ms == 55000U) assert(raises == initial_raises + 1 && p->wanted_level == 3);
     }
     assert(page.cfg.vcpd_max_reinforce == 255 && dispatches[2] > 11); /* beyond the former 10 rounds */
 

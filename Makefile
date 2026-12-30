@@ -2,7 +2,7 @@
 # 需在 Linux / WSL 环境下安装 ps5-payload-dev/sdk 并配置 PS5_PAYLOAD_SDK 环境变量
 
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-PEO_VERSION     ?= v1.50.2
+PEO_VERSION     ?= v1.51.0
 export PEO_VERSION
 
 # 1) 驻留模块 (运行于 GTA VI 进程 0x9300400000，无 libc 依赖)
@@ -30,6 +30,7 @@ RES_SRCS := \
     src/resident/engine_patches.c \
     src/resident/mod_callvcpd.c \
     src/resident/mod_duty.c \
+    src/resident/duty_takeover.c \
     src/resident/duty_music.c \
     src/resident/duty_uniform.c \
     src/resident/duty_look.c \
@@ -46,6 +47,7 @@ RES_SRCS := \
     src/resident/mod_pursuit.c \
     src/resident/pursuit_intercept.c \
     src/resident/pursuit_roadblock.c \
+    src/resident/arrest_scene.c \
     src/resident/mod_arrest.c \
     src/resident/mod_gang_hit.c \
     src/resident/mod_hud_gfx.c \

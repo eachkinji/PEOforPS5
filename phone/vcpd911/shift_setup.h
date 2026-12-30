@@ -40,19 +40,17 @@ static void draw_setup(void) {
              local_text("上岗设置", "Shift setup"), role_name());
     phone_text(TXT_REVIEW, line);
     phone_text(TXT_CRIME, (unsigned)duty_view.agency < 3 ? agencies[duty_view.agency][en] : "—");
-    phone_text(TXT_WAVES, duty_view.active || duty_view.dress ? dress_status() :
-               local_text("仅在上岗时应用，警种单独选择", "Applied at sign-in · Role is separate"));
+    phone_text(TXT_WAVES, duty_view.active ? local_text("真实警员执勤中 · 自动听从调度", "On duty as real officer · Auto dispatch") :
+               local_text("上岗时通过镜头直接接管真实警员", "Switches camera directly into a real officer"));
     const char *format = duty_view.active ? "%s    %s" : "%s    ‹  %s  ›";
     snprintf(line, sizeof line, format, local_text("执法单位", "Agency"), agency_code());
     phone_text(TXT_MODE, line);
-    phone_text(TXT_RADIO, duty_view.agency ?
-               local_text("县警署可选标准巡逻制服、水警制服或便衣", "Sheriff · Patrol, marine or own clothes") :
-               local_text("罪城警局可选标准巡逻制服、摩巡制服或便衣", "VCPD · Patrol, motor or own clothes"));
-    snprintf(line, sizeof line, format, local_text("制服", "Uniform"), uniform_name());
+    phone_text(TXT_RADIO, local_text("按所选机构优先匹配对应真实警员，阵亡自动续接",
+                                     "Matches agency officer; auto-switches on officer down"));
+    snprintf(line, sizeof line, format, local_text("警员类型", "Preset"), uniform_name());
     phone_text(TXT_GUARD, line);
-    phone_text(TXT_STATS, duty_view.active ? local_text("结束执勤后可更换单位和制服", "End shift to change agency or uniform") :
-               duty_view.dress >= 4 ? local_text("原装恢复后可再次上岗", "Wait for restoration before signing in") :
-               local_text("左右切换或按 × 选择，返回执勤页上岗", "Use ← / → or × to choose. Sign in on Duty."));
+    phone_text(TXT_STATS, duty_view.active ? local_text("结束执勤后可更换所属机构", "End shift to change agency") :
+               local_text("左右切换或按 × 选择，返回执勤页一键切警上岗", "Use ← / → or × to choose. Deploy on Duty."));
     phone_text(TXT_STARS, local_text("返回执勤", "Back to duty"));
 }
 

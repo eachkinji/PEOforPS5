@@ -9,6 +9,8 @@ void mod_duty_publish(const PeoFrameCtx *ctx, PeoPhoneState *out);
 int  mod_duty_command(PeoFrameCtx *ctx, int field, int value);
 int mod_duty_role(void);
 int mod_duty_busy(void);
+int mod_duty_switching(void);
+uint32_t mod_duty_officer_seq(void);
 PeoEntityRef mod_duty_subject(void);
 struct PeoDutyCase;
 int mod_duty_radio_subject(const PeoPedSnap *p, const struct PeoDutyCase *c);

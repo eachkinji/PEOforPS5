@@ -265,7 +265,10 @@ static void unbrake(const PeoFrameCtx *ctx, Actor *a) {
 /* A queued ped may materialize just after the player goes off duty. Collect
  * only our original request, never issue another spawn during cleanup. */
 void callout_scene_drain(const PeoFrameCtx *ctx) {
-    if (!selected || !scene.draining || !playable(ctx)) return;
+    if (!selected || !playable(ctx)) return;
+    if (ctx->duty_handoff && scene.id && peo_ref_valid(scene.owner))
+        scene.owner = ctx->player_ref;
+    if (!scene.draining) return;
     clear_guide();
     int same = peo_ref_equal(scene.owner, ctx->player_ref);
     int shutdown = peo_ctrl() && peo_ctrl()->shutdown_req;
@@ -394,7 +397,7 @@ static int recruit(const PeoFrameCtx *ctx, int vehicle, int suspect, float radiu
         float d = peo_dist_sq(p->pos, scene.point);
         float range = peo_dist_sq(p->pos, ctx->player_pos);
         float dz = p->pos.z - scene.point.z;
-        if (!(range >= 100.f && range <= 14400.f && d <= radius * radius &&
+        if (!(range >= 100.f && range <= 32400.f && d <= radius * radius &&
               dz * dz <= (scene.count ? 9.f : 225.f)) ||
             !!p->in_vehicle != vehicle || !peo_law_eligible(p) ||
             peo_is_gang_member_slot(p->slot) || protected_ref(ctx, p->ref) ||
@@ -433,11 +436,6 @@ static int recruit(const PeoFrameCtx *ctx, int vehicle, int suspect, float radiu
                 !driving(ctx, &actor)) continue;
             ++scene.cast.driver;
             if (family() == CO_VEHICLE) {
-                int seats = peo_veh_seat_count(actor.car);
-                int occupied = 0;
-                for (int seat=0; seat<seats-1; ++seat)
-                    if (!peo_veh_seat_free(actor.car,seat)) { occupied=1; break; }
-                if (occupied) continue;
                 if (scene.id == CO_DRIVEOFF && (peo_dist_sq(p->pos,scene.site) > 25.f*25.f ||
                     !(peo_ent_speed(actor.car) < 4.f))) continue;
             }
@@ -553,7 +551,10 @@ static int plan_walkups(const PeoFrameCtx *ctx) {
             break;
         }
     }
-    if (!scene.walkup_model) scene.walkup_model = peo_pick_loaded_civilian_model(ctx);
+    if (!scene.walkup_model) {
+        scene.walkup_model = peo_pick_loaded_civilian_model(ctx);
+        if (scene.walkup_model) scene.walkup_group = PEO_REL_CIVMALE;
+    }
     if (!scene.walkup_model || gang_model_faction(scene.walkup_model)) return 0;
     scene.walkups = scene.id == CO_BAG_SNATCH || scene.id == CO_DISTURBANCE ||
                     scene.id == CO_DEALING ? 2 : 1;
@@ -820,10 +821,11 @@ static int staged_drive(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t a
             peo_task_veh_drive_wander(r,car,13.f,DRIVE_NORMAL);
             break;
         case CO_PURSUIT: {
-            PeoEntityRef law=nearby_officer(ctx,pos,35.f);
-            if (peo_ref_valid(law) && peo_ent_has_los(r,law)) {
+            float detect_range = (scene.inspect.attending || ctx->player_on_duty) ? 135.f : 35.f;
+            PeoEntityRef law=nearby_officer(ctx,pos,detect_range);
+            if (peo_ref_valid(law) && (scene.inspect.attending || ctx->player_on_duty || peo_ent_has_los(r,law))) {
                 PeoVec3 origin=peo_ref_equal(law,ctx->player_ref) ? ctx->player_pos : peo_ent_coords(law);
-                peo_task_veh_flee_coord(r,car,origin,38.f);
+                peo_task_veh_flee_coord(r,car,origin,42.f);
                 break;
             }
             if (!a->step) peo_task_veh_drive_wander(r,car,15.f,DRIVE_NORMAL);
@@ -1100,6 +1102,13 @@ static int prepare_cast(const PeoFrameCtx *ctx) {
     int rc = peo_async_ped_poll(&scene.queue, ctx, &ref, &ptr);
     if (!rc) return 0;
     if (rc < 0) {
+        /* 枪战场景已有至少 2 名就位人员时直接开战，避免单名刷人异常导致整场流产 */
+        if (family() == CO_SHOOTOUT && scene.count >= 2) {
+            peo_logf("[Scene] partial_cast kind=%d ready=%d/%d, starting firefight", scene.id, scene.count, total);
+            for (int i = 0; i < scene.count; ++i) scene.actors[i].seen_ms = ctx->now_ms;
+            scene.start_ms = ctx->now_ms;
+            return 1;
+        }
         /* A submitted request may still materialize. Never double-spawn it. */
         if (scene.queue.spawn_sent) return setup_failure("unmatched_spawn");
         if (++scene.retries > 2) return setup_failure("model_or_queue");
@@ -1206,7 +1215,7 @@ static int shootout(const PeoFrameCtx *ctx, const PeoPedSnap **p) {
      * the encounter ends by itself. This is not a custody or LAW receipt. */
     if (scene.started && !missing && sides != 3 && !busy) {
         if (!scene.quiet) { scene.quiet = 1; scene.phase_ms = ctx->now_ms; }
-        else if (ctx->now_ms - scene.phase_ms >= 8000U) return 2;
+        else if (ctx->now_ms - scene.phase_ms >= 2000U) return 2;
     } else scene.quiet = 0;
     scene.lead = lead;
     if (scene.started || ready) return 1;
@@ -1239,6 +1248,7 @@ static int step_scene(const PeoFrameCtx *ctx, PeoEntityRef controlled) {
          * count a missing hostile as dead or in custody at clearance. */
         if (family() != CO_SHOOTOUT && i == 0) return setup_failure("lost_subject");
     }
+    if (family() != CO_SHOOTOUT && scene.actors[0].gone) return 2;
     if (family() != CO_SHOOTOUT && !p[0]) return -1;
     uint32_t age = ctx->now_ms - scene.start_ms;
     int result;

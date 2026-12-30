@@ -1,6 +1,7 @@
 /* 无案号盘查只持有现场控制，不占用 LAW 的拘捕槽。确认原案后才升级为拘捕。
  * 原案的受理时间、案号、完整引用、实体槽须同时匹配。绝不代报或加星。 */
 #include "duty_field.h"
+#include "arrest_scene.h"
 #include "duty_evidence.h"
 #include "law_events.h"
 #include "mod_arrest.h"
@@ -9,7 +10,7 @@
 typedef struct FieldControl {
     PeoEntityRef player, ref, halt, cruiser;
     uint32_t slot, incident, reported, entered, sampled, move_ms, cuff_ms, seated_ms;
-    uint8_t stage, guard, hands_sent, cuff_sent, leaving, rear, deferred, attempts;
+    uint8_t stage, guard, hands_sent, cuff_sent, cuff_anim, leaving, rear, deferred, attempts;
     uint8_t inquiry, warned;
     uint32_t pending_since, missing_since;
 } FieldControl;
@@ -128,6 +129,7 @@ static void field_release_brake(void) {
 static void field_finish(const PeoFrameCtx *ctx) {
     PeoEntityRef ref = control.ref;
     if (duty_field_owns(ref)) {
+        arrest_scene_cancel(ref);
         if (ctx && !ctx->player_valid) {
             /* 黑屏时不可访问实体。保留排他槽，到下一有效帧只回收，不恢复执法。 */
             control.deferred = 1;
@@ -401,27 +403,58 @@ static int field_action(const PeoFrameCtx *ctx, int field, const PeoPedSnap *p, 
     int mine = duty_field_owns(ref);
     int aboard = mine && field_aboard();
     float radius = (field == PH_DUTY_STOP || field == PH_DUTY_PLATE) ? 35.f : field == PH_DUTY_SURRENDER ? 15.f :
-                   field == PH_DUTY_CUFF ? 2.25f : 3.5f;
+                   field == PH_DUTY_CUFF ? 3.0f : 3.5f;
     if (!aboard && (!(peo_dist_sq(ctx->player_pos, peo_ent_coords(ref)) <= radius * radius) ||
         (!mine && (!c.visible || !peo_ent_on_screen(ref))) || !peo_ent_has_los(ctx->player_ref, ref))) return 0;
     if (field >= PH_DUTY_ID && field <= PH_DUTY_RELEASE) return field_check(ctx, field, p, &c);
     if (field == PH_DUTY_CHECK)
         return mine && !peo_ped_is_in_any_vehicle(ref) && !peo_ped_is_in_any_vehicle(ctx->player_ref) &&
                peo_ent_speed(ref) <= 1.f && field_search(p, &c);
-    if (!peo_task_can_issue(ref) || field_down(ref)) return 0;
+    int is_down = field_down(ref);
+    if (!peo_task_can_issue(ref) || (is_down && field != PH_DUTY_CUFF)) return 0;
     if (field == PH_DUTY_STOP || field == PH_DUTY_SURRENDER)
         return field_stop(ctx, p, &c, field == PH_DUTY_SURRENDER);
-    if (!mine || control.inquiry || !peo_law_has_incident(incident) || field_danger(ref)) return 0;
     if (field == PH_DUTY_CUFF) {
-        if (control.stage != DUTY_F_HANDS_UP || control.cuff_sent ||
-            ctx->now_ms - control.entered < 600U || ctx->now_ms - control.entered >= 20000U ||
-            peo_ped_is_in_any_vehicle(ctx->player_ref) || peo_ped_is_in_any_vehicle(ref) ||
-            !(peo_ent_speed(ref) <= .45f) || peo_ped_is_cuffed(ref) ||
-            !peo_ped_set_handcuffs(ref, 1)) return 0;
+        if (!peo_law_has_incident(incident) || control.inquiry || field_danger(ref) ||
+            control.cuff_sent || peo_ped_is_in_any_vehicle(ctx->player_ref) ||
+            peo_ped_is_in_any_vehicle(ref) || peo_ped_is_cuffed(ref)) return 0;
+        if (is_down) {
+            if (!(peo_ent_speed(ref) <= .6f)) return 0;
+            if (!mine) {
+                if (control.stage != DUTY_F_IDLE && control.stage != DUTY_F_RESIST) return 0;
+                if (!mod_arrest_field_claim(p)) return 0;
+                control = (FieldControl){.player=ctx->player_ref, .ref=ref, .slot=p->slot,
+                    .incident=c.incident, .reported=c.reported_ms, .sampled=ctx->now_ms};
+            }
+            if (!control.guard) {
+                peo_ped_set_block_events(ref, 1);
+                control.guard = 1;
+            }
+            field_stage(DUTY_F_HANDS_UP, ctx->now_ms);
+        } else {
+            if (!mine || !(peo_ent_speed(ref) <= .45f)) return 0;
+            if (control.stage == DUTY_F_HANDS_UP) {
+                if (ctx->now_ms - control.entered < 600U || ctx->now_ms - control.entered >= 20000U) return 0;
+            } else if (control.stage == DUTY_F_STOPPED) {
+                if (ctx->now_ms - control.entered < 600U) return 0;
+                field_stage(DUTY_F_HANDS_UP, ctx->now_ms);
+            } else {
+                return 0;
+            }
+        }
+        if (arrest_scene_start(ctx->player_ref, ref, 1, is_down, ctx->now_ms)) {
+            control.cuff_anim = 1;
+            control.cuff_sent = 1;
+            control.cuff_ms = ctx->now_ms;
+            field_notice("正在为嫌犯上铐", "Cuffing suspect.");
+            return 1;
+        }
+        if (!peo_ped_set_handcuffs(ref, 1)) return 0;
         control.cuff_sent = 1;
         control.cuff_ms = ctx->now_ms;
         return 1;
     }
+    if (!mine || control.inquiry || !peo_law_has_incident(incident) || field_danger(ref)) return 0;
     if (control.stage < DUTY_F_CUFFED || !control.cuff_sent || !peo_ped_is_cuffed(ref)) return 0;
     if (field == PH_DUTY_ESCORT && control.stage == DUTY_F_CUFFED && !peo_ped_is_in_any_vehicle(ref)) {
         field_stage(DUTY_F_FOLLOW, ctx->now_ms);
@@ -614,10 +647,25 @@ static void field_step(const PeoFrameCtx *ctx) {
         return;
     }
     if (control.stage == DUTY_F_HANDS_UP) {
+        if (control.cuff_anim) {
+            ArrestSceneState sc = arrest_scene_state(ref);
+            if (sc == ARREST_SCENE_ACTIVE) {
+                if (ctx->now_ms - control.cuff_ms >= 16000U) {
+                    field_finish(ctx);
+                    field_notice("上铐动作超时，请重新控制嫌犯", "Cuffing timed out. Regain control.");
+                }
+                return;
+            }
+            arrest_scene_consume(ref);
+            control.cuff_anim = 0;
+            control.cuff_ms = ctx->now_ms;
+            if (!peo_ped_is_cuffed(ref)) peo_ped_set_handcuffs(ref, 1);
+        }
         if (peo_ped_is_cuffed(ref)) {
             if (peo_ped_is_in_any_vehicle(ref)) { field_finish(ctx); return; }
             field_stage(DUTY_F_CUFFED, ctx->now_ms);
             if (peo_task_can_issue(ref)) peo_task_stand_still(ref, 8000);
+            field_notice("已上铐。可押送至警车或移交现场警员", "Suspect cuffed. Escort to cruiser or hand over.");
         } else if (ctx->now_ms - control.cuff_ms >= 2000U) {
             field_finish(ctx);
             field_notice("未确认上铐，请重新控制嫌犯", "Cuffs not confirmed. Regain control.");

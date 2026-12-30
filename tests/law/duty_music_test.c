@@ -18,9 +18,11 @@ static PeoFrameCtx frame;
 
 static struct {
     int player_dead, shooting, in_combat;
-    int triggers, cancels;
-    char last_trigger[64];
-    char last_cancel[64];
+    int external_music_playing;
+    int fail_play;
+    int plays, stops, invalidates;
+    uint8_t last_tier;
+    int last_init;
     PeoEntityRef subject;
     PeoDutyCase cases[8];
     PeoCalloutInfo callout;
@@ -30,28 +32,21 @@ static struct {
 void *peo_memset(void *p, int c, size_t n) { return memset(p, c, n); }
 void peo_logf(const char *fmt, ...) { (void)fmt; }
 
-int peo_audio_music_trigger(const char *event_name) {
-    assert(event_name && *event_name);
-    snprintf(sim.last_trigger, sizeof(sim.last_trigger), "%s", event_name);
-    ++sim.triggers;
+int peo_audio_music_is_playing(void) { return sim.external_music_playing; }
+int peo_audio_wanted_music_play(uint8_t tier, int init_score) {
+    assert(tier >= PEO_WANTED_MUSIC_SEARCH && tier <= PEO_WANTED_MUSIC_STAR5);
+    sim.last_tier = tier;
+    sim.last_init = init_score;
+    ++sim.plays;
+    return sim.fail_play ? 0 : 1;
+}
+int peo_audio_wanted_music_stop(void) {
+    ++sim.stops;
     return 1;
 }
-int peo_audio_music_cancel(const char *event_name) {
-    assert(event_name && *event_name);
-    snprintf(sim.last_cancel, sizeof(sim.last_cancel), "%s", event_name);
-    ++sim.cancels;
-    return 1;
+void peo_audio_wanted_music_invalidate(void) {
+    ++sim.invalidates;
 }
-
-int32_t peo_audio_sb_create(uint32_t bank_hash, int32_t flag) { (void)bank_hash; (void)flag; return -1; }
-void peo_audio_sb_cleanup(int32_t bank_id) { (void)bank_id; }
-int peo_audio_sb_check_sound(int32_t bank_id, uint32_t sound_hash) { (void)bank_id; (void)sound_hash; return 0; }
-int32_t peo_audio_sb_sound_create(int32_t bank_id, uint32_t sound_hash) { (void)bank_id; (void)sound_hash; return -1; }
-void peo_audio_sb_sound_prepare(int32_t sound_id) { (void)sound_id; }
-void peo_audio_sb_sound_play(int32_t sound_id) { (void)sound_id; }
-void peo_audio_sb_sound_stop(int32_t sound_id) { (void)sound_id; }
-void peo_audio_sb_sound_cleanup(int32_t sound_id) { (void)sound_id; }
-int peo_audio_sb_sound_is_playing(int32_t sound_id) { (void)sound_id; return 0; }
 
 int peo_ent_is_dead(PeoEntityRef r) { return r.lo == PLAYER && sim.player_dead; }
 int peo_ped_is_shooting(PeoEntityRef r) { return r.lo >= SUSPECT && sim.shooting; }
@@ -84,10 +79,10 @@ static void reset(void) {
     frame.now_ms = 1000U;
     frame.ped_count = 1;
     frame.peds[0] = (PeoPedSnap){
-        .ref = REF(SUSPECT), .slot = SUSPECT, .wanted_level = 2, .incident_id = 55U
+        .ref = REF(SUSPECT), .slot = SUSPECT, .wanted_level = 1, .incident_id = 55U
     };
     sim.subject = REF(SUSPECT);
-    sim.cases[SUSPECT] = (PeoDutyCase){.incident = 55U, .stars = 2, .visible = 1};
+    sim.cases[SUSPECT] = (PeoDutyCase){.incident = 55U, .stars = 1, .visible = 1};
     duty_music_init();
 }
 
@@ -96,25 +91,39 @@ static void tick(uint32_t dt) {
     duty_music_tick(&frame, &page.cfg);
 }
 
-static void test_transitions_and_hysteresis(void) {
+static void test_transitions_tiers_and_hysteresis(void) {
     reset();
     /* Off-duty stays silent */
     frame.player_on_duty = 0;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_OFF && !sim.triggers);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && !sim.plays && !sim.stops);
 
-    /* Going on-duty with visible 2-star primary case -> immediate LOW */
+    /* Going on-duty with visible 1-star primary case -> immediate LOW + STAR1 + init_score=1 */
     frame.player_on_duty = 1;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_LOW && duty_music_stars() == 2);
-    assert(page.tel.duty_music_state == DUTY_MUSIC_LOW && page.tel.duty_music_stars == 2);
-    assert(sim.triggers == 1 && strcmp(sim.last_trigger, "PEO_DUTY_WANTED_LOW") == 0);
+    assert(duty_music_state() == DUTY_MUSIC_LOW && duty_music_stars() == 1);
+    assert(page.tel.duty_music_state == DUTY_MUSIC_LOW && page.tel.duty_music_stars == 1);
+    assert(sim.plays == 1 && sim.last_tier == PEO_WANTED_MUSIC_STAR1 && sim.last_init == 1);
 
-    /* Gunfight / 3-star escalates immediately to HIGH */
+    /* Escalating 1-star -> 2-star inside LOW triggers STAR2 immediately without re-init */
+    sim.cases[SUSPECT].stars = 2;
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_LOW && duty_music_stars() == 2);
+    assert(sim.plays == 2 && sim.last_tier == PEO_WANTED_MUSIC_STAR2 && sim.last_init == 0);
+
+    /* 3-star escalates immediately to HIGH + STAR3 */
     sim.cases[SUSPECT].stars = 3;
     tick(100);
     assert(duty_music_state() == DUTY_MUSIC_HIGH && duty_music_stars() == 3);
-    assert(sim.triggers == 2 && strcmp(sim.last_trigger, "PEO_DUTY_WANTED_HIGH") == 0);
+    assert(sim.plays == 3 && sim.last_tier == PEO_WANTED_MUSIC_STAR3 && sim.last_init == 0);
+
+    /* 4-star and 5-star escalate tier smoothly inside HIGH */
+    sim.cases[SUSPECT].stars = 4;
+    tick(100);
+    assert(sim.plays == 4 && sim.last_tier == PEO_WANTED_MUSIC_STAR4 && sim.last_init == 0);
+    sim.cases[SUSPECT].stars = 5;
+    tick(100);
+    assert(sim.plays == 5 && sim.last_tier == PEO_WANTED_MUSIC_STAR5 && sim.last_init == 0);
 
     /* Sight lost -> debounced 2000ms before switching to SEARCH */
     sim.cases[SUSPECT].visible = 0;
@@ -124,12 +133,13 @@ static void test_transitions_and_hysteresis(void) {
     assert(duty_music_state() == DUTY_MUSIC_HIGH);
     tick(200);
     assert(duty_music_state() == DUTY_MUSIC_SEARCH);
-    assert(strcmp(sim.last_trigger, "PEO_DUTY_WANTED_SEARCH") == 0);
+    assert(sim.plays == 6 && sim.last_tier == PEO_WANTED_MUSIC_SEARCH && sim.last_init == 0);
 
-    /* Sight regained -> immediate re-escalation from SEARCH to HIGH */
+    /* Sight regained -> immediate re-escalation from SEARCH to HIGH + STAR5 */
     sim.cases[SUSPECT].visible = 1;
     tick(100);
     assert(duty_music_state() == DUTY_MUSIC_HIGH);
+    assert(sim.plays == 7 && sim.last_tier == PEO_WANTED_MUSIC_STAR5 && sim.last_init == 0);
 
     /* Lose sight again -> enter SEARCH -> 30s timeout stops music */
     sim.cases[SUSPECT].visible = 0;
@@ -137,36 +147,55 @@ static void test_transitions_and_hysteresis(void) {
     tick(2000);
     assert(duty_music_state() == DUTY_MUSIC_SEARCH);
     tick(29000);
-    assert(duty_music_state() == DUTY_MUSIC_SEARCH);
+    assert(duty_music_state() == DUTY_MUSIC_SEARCH && sim.stops == 0);
     tick(1000);
     assert(duty_music_state() == DUTY_MUSIC_OFF && duty_music_stars() == 0);
     assert(page.tel.duty_music_state == DUTY_MUSIC_OFF && page.tel.duty_music_stars == 0);
-    assert(strcmp(sim.last_cancel, "PEO_DUTY_WANTED_SEARCH") == 0);
-    assert(strcmp(sim.last_trigger, "PEO_DUTY_WANTED_STOP") == 0);
-    puts("PASS duty music LOW/HIGH/SEARCH transitions, 2s hysteresis and 30s search timeout");
+    assert(sim.stops == 1);
+    puts("PASS duty music 1-5 star tiers, 2s hysteresis and 30s search timeout");
 }
 
-static void test_gunfight_fallback_and_guards(void) {
+static void test_retry_external_music_and_guards(void) {
     reset();
-    /* 1-star with duty_threat escalates to HIGH immediately */
-    sim.cases[SUSPECT].stars = 1;
+    /* External scripted music playing -> do not stomp or send stray stop on close */
+    sim.external_music_playing = 1;
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_LOW && sim.plays == 0 && sim.stops == 0);
+    /* External music stops -> retry after 1000ms starts native wanted score with init=1 */
+    sim.external_music_playing = 0;
+    tick(900);
+    assert(sim.plays == 0);
+    tick(100);
+    assert(sim.plays == 1 && sim.last_tier == PEO_WANTED_MUSIC_STAR1 && sim.last_init == 1);
+
+    /* 1-star with duty_threat escalates to HIGH (STAR3) immediately */
     frame.duty_threat = REF(SUSPECT);
     tick(100);
     assert(duty_music_state() == DUTY_MUSIC_HIGH && duty_music_stars() == 1);
+    assert(sim.last_tier == PEO_WANTED_MUSIC_STAR3 && sim.last_init == 0);
 
-    /* Clearing duty_threat de-escalates HIGH -> LOW after 2s debounce */
+    /* Clearing duty_threat de-escalates HIGH -> LOW (STAR1) after 2s debounce */
     frame.duty_threat = NONE;
     tick(100);
     assert(duty_music_state() == DUTY_MUSIC_HIGH);
     tick(2000);
-    assert(duty_music_state() == DUTY_MUSIC_LOW);
+    assert(duty_music_state() == DUTY_MUSIC_LOW && sim.last_tier == PEO_WANTED_MUSIC_STAR1);
 
     /* Custody / arrest stops immediately */
     sim.cases[SUSPECT].custody = 1;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_OFF);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 1);
 
-    /* Accepted callout fallback when mod_duty_subject() is empty */
+    /* Score not ready retry path + no stray stop if never played */
+    reset();
+    sim.fail_play = 1;
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_LOW && sim.plays == 1);
+    sim.cases[SUSPECT].custody = 1;
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 0);
+
+    /* Accepted callout fallback + player wanted / config / shutdown / invalidate */
     reset();
     sim.subject = NONE;
     frame.ped_count = 1;
@@ -178,28 +207,37 @@ static void test_gunfight_fallback_and_guards(void) {
     sim.callout.accepted = 1;
     tick(100);
     assert(duty_music_state() == DUTY_MUSIC_HIGH && duty_music_stars() == 4);
+    assert(sim.plays == 1 && sim.last_tier == PEO_WANTED_MUSIC_STAR4 && sim.last_init == 1);
 
-    /* Player wanted / config off / mission suspend / player switch stop immediately */
     frame.player_wanted_level = 1;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_OFF);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 1);
     frame.player_wanted_level = 0;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_HIGH);
+    assert(duty_music_state() == DUTY_MUSIC_HIGH && sim.plays == 2 && sim.last_init == 1);
+
     page.cfg.duty_wanted_music = 0;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_OFF);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 2);
     page.cfg.duty_wanted_music = 1;
     tick(100);
-    assert(duty_music_state() == DUTY_MUSIC_HIGH);
+    assert(duty_music_state() == DUTY_MUSIC_HIGH && sim.plays == 3 && sim.last_init == 1);
+
     duty_music_shutdown();
-    assert(duty_music_state() == DUTY_MUSIC_OFF && page.tel.duty_music_state == DUTY_MUSIC_OFF);
-    puts("PASS duty music gunfight, callout fallback, custody and safety guards");
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 3 && sim.invalidates == 1);
+
+    /* World invalidation must not call stop */
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_HIGH && sim.plays == 4);
+    frame.player_valid = 0;
+    tick(100);
+    assert(duty_music_state() == DUTY_MUSIC_OFF && sim.stops == 3 && sim.invalidates == 2);
+    puts("PASS duty music retry, external music yield, callout fallback and guards");
 }
 
 int main(void) {
-    test_transitions_and_hysteresis();
-    test_gunfight_fallback_and_guards();
+    test_transitions_tiers_and_hysteresis();
+    test_retry_external_music_and_guards();
     puts("duty_music OK");
     return 0;
 }

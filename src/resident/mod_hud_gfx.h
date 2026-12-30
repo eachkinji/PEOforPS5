@@ -67,6 +67,7 @@ typedef struct PeoBodycamInfo {
 void mod_hud_gfx_set_bodycam(unsigned mode, unsigned source_id, unsigned index, unsigned count,
                              unsigned elapsed_s, int in_vehicle, PeoBodycamInfo info);
 void mod_hud_gfx_set_duty(const PeoPhoneState *phone);
+void mod_hud_gfx_set_duty_takeover(int switching, uint32_t officer_seq);
 /* Copies the displayed glyphs on update. NULL clears both caption areas. */
 void mod_hud_radio_update(const PeoRadioFrame *frame);
 void mod_hud_radio_intel(const PeoRadioFrame *frame, uint32_t now);

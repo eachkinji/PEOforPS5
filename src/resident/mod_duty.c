@@ -5,6 +5,7 @@
 #include "mod_callouts.h"
 #include "duty_fleet.h"
 #include "duty_identity.h"
+#include "duty_takeover.h"
 #include "duty_uniform.h"
 #include "mod_duty.h"
 #include "duty_crime.h"
@@ -32,9 +33,9 @@ static struct {
     PeoEntityRef player, key_owner;
     int32_t selected, key;
     int relieving;
-    uint32_t notice_ms, last_clear_ms;
+    uint32_t notice_ms, last_clear_ms, idle_preset_ms;
     uint8_t correcting;
-    uint8_t ready, notified, role, issued;
+    uint8_t ready, notified, role, issued, idle_armed;
     int published_car, published_buddy, published_post;
     int count;
     DutyRow rows[PEO_DUTY_MAX];
@@ -59,6 +60,7 @@ static int received(const DutyRow *r) {
 
 void mod_duty_reset(const PeoFrameCtx *ctx) {
     if (ctx && peo_ref_valid(shift.player)) peo_law_release_player_shield(ctx);
+    duty_takeover_reset(ctx);
     duty_uniform_end(ctx);
     if (!ctx) {
         preferences.agency = preferences.uniform = 0;
@@ -82,10 +84,11 @@ static int eligible(const PeoFrameCtx *ctx) {
     if (!serving && ctx->player_wanted_level) return DUTY_WANTED;
     if (mod_gang_hit_is_active() || mod_interact_gang_order_id()) return DUTY_GANG;
     if (!peo_ref_valid(shift.player) && mod_interact_is_calling()) return DUTY_CALL;
-    if (peo_ent_is_dead(ctx->player_ref)) return DUTY_UNAVAILABLE;
+    /* 接管警员阵亡时由 duty_takeover 在医院复活前自动切换至下一名真实警员，不断班 */
+    if (!duty_takeover_active() && peo_ent_is_dead(ctx->player_ref)) return DUTY_UNAVAILABLE;
     if (!serving && peo_law_get_wanted_incident(ctx->player_ref) >= 0) return DUTY_PLAYER_CASE;
     if (duty_suspended(ctx->now_ms)) return DUTY_SUSPENDED;
-    if (!peo_ref_valid(shift.player) && !duty_station_near(ctx->player_pos)) return DUTY_STATION;
+    /* 取消警局 30 米范围签到限制，自由漫游任意位置均可切换至真实警员上岗 */
     return DUTY_OK;
 }
 
@@ -97,6 +100,8 @@ static DutyRow *duty_row(int token) {
 
 int mod_duty_role(void) { return shift.role; }
 int mod_duty_busy(void) { return shift.selected || duty_board_active() || duty_field_stage() != DUTY_F_IDLE; }
+int mod_duty_switching(void) { return duty_takeover_switching(); }
+uint32_t mod_duty_officer_seq(void) { return duty_takeover_officer_count(); }
 PeoEntityRef mod_duty_subject(void) {
     const DutyRow *r = duty_row(shift.selected);
     return r ? r->ref : (PeoEntityRef){0};
@@ -213,8 +218,45 @@ static PeoEntityRef duty_threat(PeoFrameCtx *ctx) {
 void mod_duty_update(PeoFrameCtx *ctx) {
     ctx->player_on_duty = 0;
     ctx->duty_agency = 0;
+    ctx->duty_handoff = 0;
     duty_fleet_refs(ctx);
     ctx->duty_threat = (PeoEntityRef){0};
+
+    /* 先推进真实警员接管与高空切换镜头状态机（阵亡时以当前主案坐标为重心选最近警员续接） */
+    PeoVec3 focus_hint = ctx->player_pos;
+    int has_focus_hint = 0;
+    const DutyRow *focus_row = duty_row(shift.selected);
+    if (focus_row) {
+        focus_hint = focus_row->last_seen;
+        has_focus_hint = 1;
+    }
+    duty_takeover_tick(ctx, focus_hint, has_focus_hint);
+    if (duty_takeover_take_handoff()) ctx->duty_handoff = 1;
+    if (duty_takeover_take_exited()) {
+        peo_logf("[Duty] 下岗切回原主角完成");
+        mod_duty_reset(ctx);
+        return;
+    }
+    if (ctx->duty_handoff && peo_ref_valid(shift.player) && ctx->player_valid &&
+        peo_ref_valid(ctx->player_ref) && !duty_takeover_exiting()) {
+        /* 首次上岗切警或阵亡切换至新警员：将值班归属无缝交接给新警员，保持案件与追捕不断线 */
+        shift.player = ctx->player_ref;
+        shift.key_owner = ctx->player_ref;
+        ctx->player_wanted_level = 0;
+        duty_identity_begin(&shift.identity, ctx);
+        if (duty_takeover_take_started()) {
+            duty_fleet_adopt_or_request_partner(ctx, shift.role);
+            shift.idle_armed = 1;
+            shift.idle_preset_ms = ctx->now_ms - 4500U; /* 落地 1.5s 后立即触发首次真实犯罪 */
+        }
+        if (duty_takeover_take_respawned()) {
+            duty_fleet_adopt_or_request_partner(ctx, shift.role);
+            int en = !peo_language_chinese();
+            peo_hud_try_notice(en ? "Switched to new officer - continuing shift"
+                                  : "已接入新执勤警员，继续当前任务");
+        }
+    }
+
     if (!ctx->player_valid || ctx->mission_suspended ||
         (ctx->player_wanted_level && !peo_ref_valid(shift.player)) ||
         !peo_ref_equal(shift.key_owner, ctx->player_ref)) {
@@ -229,7 +271,8 @@ void mod_duty_update(PeoFrameCtx *ctx) {
         return;
     }
     int reason = peo_ref_equal(shift.player, ctx->player_ref) ? eligible(ctx) : DUTY_UNAVAILABLE;
-    if (reason == DUTY_OK && !duty_identity_update(&shift.identity, ctx)) reason = DUTY_UNAVAILABLE;
+    if (reason == DUTY_OK && !duty_takeover_switching() && !duty_identity_update(&shift.identity, ctx))
+        reason = DUTY_UNAVAILABLE;
     if (reason != DUTY_OK) {
         peo_logf("[Duty] end reason=%d focus=%d", reason, shift.selected);
         mod_duty_reset(ctx);
@@ -254,6 +297,18 @@ void mod_duty_update(PeoFrameCtx *ctx) {
     duty_field_update(ctx, duty_station_near(ctx->player_pos));
     duty_finish_case(ctx);
     if (!ctx->player_on_duty) return;
+    /* 空闲无案时定期自动预设真实犯罪警情，保证持续听从调度无需手动接单 */
+    if (!duty_takeover_switching() && !mod_duty_busy() && !duty_board_held()) {
+        if (!shift.idle_armed) {
+            shift.idle_armed = 1;
+            shift.idle_preset_ms = ctx->now_ms;
+        } else if (ctx->now_ms - shift.idle_preset_ms >= 6000U) {
+            shift.idle_preset_ms = ctx->now_ms;
+            mod_callouts_preset_pursuit(ctx, ctx->player_pos);
+        }
+    } else {
+        shift.idle_armed = 0;
+    }
     DutyRow *r = duty_row(shift.selected);
     if (r) for (int i = 0; i < ctx->ped_count; ++i) {
         const PeoPedSnap *p = ctx->peds + i;
@@ -555,8 +610,18 @@ void mod_duty_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) {
     if (shift.selected && !v[PH_DUTY_SELECTED]) {
         DutyRow *missing = duty_row(shift.selected);
         if (missing) {
-            if (missing->serial) mod_callouts_reply(ctx,missing->serial,0);
-            duty_career_review(missing->kind, 8, 0);
+            int neutralized = peo_law_case_closed(missing->ref, missing->incident) ||
+                              (peo_ent_exists(missing->ref) &&
+                               (peo_ent_is_dead(missing->ref) || peo_ped_is_fatally_injured(missing->ref)));
+            if (neutralized) {
+                duty_career_review(missing->kind, 9, 1);
+                mod_callouts_complete(ctx, missing->serial);
+                peo_logf("[Duty] 主案嫌犯已失能/清案，正常结案 case=%d id=0x%X",
+                         missing->token, missing->incident);
+            } else {
+                if (missing->serial) mod_callouts_reply(ctx, missing->serial, 0);
+                duty_career_review(missing->kind, 8, 0);
+            }
         }
         duty_field_reset(ctx);
         duty_board_idle(ctx->now_ms);
@@ -566,6 +631,38 @@ void mod_duty_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) {
     peo_memcpy(shift.rows, next, shift.count * sizeof(next[0]));
     v[PH_DUTY_FIELD] = duty_field_stage();
     duty_board_publish(ctx, v);
+    /* 免接单自动绑定：调度指派了有效嫌犯行时立刻设为主案并建档，无需手动接警 */
+    int auto_tok = duty_board_take_auto_focus();
+    if (auto_tok > 0 && !shift.selected && duty_field_stage() < DUTY_F_CUFFED) {
+        DutyRow *ar = duty_row(auto_tok);
+        if (ar && (ar->inquiry || peo_law_has_incident(ar->incident))) {
+            for (int i = 0; i < ctx->ped_count; ++i) {
+                const PeoPedSnap *p = &ctx->peds[i];
+                PeoDutyCase c;
+                if (!peo_ref_equal(p->ref, ar->ref)) continue;
+                if (ar->inquiry) {
+                    if (peo_law_duty_case(p, &c) || !inquiry_case(ctx, p, ar, &c) || !matches(ar, p, &c)) break;
+                } else if (!peo_law_duty_case(p, &c) || !matches(ar, p, &c) || c.custody) break;
+                const PeoCalloutInfo *co = mod_callouts_actor(p->ref, p->slot);
+                int cid = ar->serial && co->serial == ar->serial ? co->id : 0;
+                if (ar->serial && (!cid || !mod_callouts_reply(ctx, ar->serial, 1))) break;
+                duty_field_reset(ctx);
+                start_file(ctx, p, cid, cid ? co->seed : c.reported_ms ^ p->slot);
+                if (!ar->inquiry) duty_evidence_confirm(p->ref, c.incident);
+                if (!ar->counted && !received(ar)) {
+                    duty_career_taken();
+                    ar->counted = 1;
+                    v[PH_DUTY_TAKEN] = peo_ctrl()->career.taken;
+                }
+                shift.selected = auto_tok;
+                v[PH_DUTY_SELECTED] = auto_tok;
+                v[PH_DUTY_AGE] = (int32_t)((ctx->now_ms - ar->seen_ms) / 1000U);
+                duty_evidence_publish(p->ref, v);
+                peo_logf("[Duty] auto_dispatch case=%d id=0x%X", auto_tok, c.incident);
+                break;
+            }
+        }
+    }
 }
 
 static int inspect(const PeoFrameCtx *ctx) {
@@ -643,12 +740,18 @@ int mod_duty_command(PeoFrameCtx *ctx, int field, int value) {
         int start = value & 1;
         if (start == ctx->player_on_duty || (field == PH_DUTY_SWAT && !start)) return 0;
         DutyIdentity identity = {0};
-        if (start && (reason != DUTY_OK || duty_uniform_state() >= DRESS_RESTORE ||
+        if (start && (reason != DUTY_OK || duty_takeover_switching() ||
                       !duty_identity_begin(&identity, ctx))) return 0;
         if (!start) {
             if (duty_field_stage() == DUTY_F_TRANSFER) return 0;
             if (shift.selected && duty_row(shift.selected))
                 duty_career_review(duty_row(shift.selected)->kind, 8, 0);
+            if (duty_takeover_active()) {
+                /* 发起高空切换镜头平滑切回原主角，落地后再完成下岗清理 */
+                duty_takeover_begin_exit(ctx);
+                shift.key = 0;
+                return 1;
+            }
         }
         mod_duty_reset(ctx);
         ctx->duty_threat = (PeoEntityRef){0};
@@ -657,13 +760,23 @@ int mod_duty_command(PeoFrameCtx *ctx, int field, int value) {
             shift.player = ctx->player_ref;
             shift.role = field == PH_DUTY_SWAT ? DUTY_ROLE_SWAT : DUTY_ROLE_PATROL;
             ctx->duty_agency = (uint8_t)preferences.agency;
-            duty_uniform_begin(ctx, preferences.agency, preferences.uniform);
+            /* 寻找场上已有通缉嫌犯作为选警重心；废除换装，直接高空切换接管真实警员 */
+            PeoVec3 hint = ctx->player_pos;
+            int has_hint = 0;
+            float best_d2 = 320.f * 320.f;
+            for (int i = 0; i < ctx->ped_count; ++i) {
+                const PeoPedSnap *p = &ctx->peds[i];
+                if (!p->wanted_level || p->is_dead || p->is_cop || p->is_player || p->is_partner) continue;
+                float d2 = peo_dist_sq(p->pos, ctx->player_pos);
+                if (d2 < best_d2) { best_d2 = d2; hint = p->pos; has_hint = 1; }
+            }
+            duty_takeover_begin_shift(ctx, preferences.agency, shift.role, hint, has_hint);
             duty_board_start(ctx->now_ms);
         }
         ctx->player_on_duty = (uint8_t)start;
         if (start) peo_law_update_player_shield(ctx);
-        peo_logf("[Duty] role=%d agency=%d uniform=%d state=%d", shift.role,
-                 preferences.agency, preferences.uniform, duty_uniform_state());
+        peo_logf("[Duty] role=%d agency=%d takeover_stage=%d", shift.role,
+                 preferences.agency, duty_takeover_stage());
         return 1;
     }
     if (!ctx->player_on_duty || duty_field_stage() == DUTY_F_TRANSFER) return 0;

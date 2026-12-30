@@ -8,7 +8,7 @@ typedef struct {
     uint32_t serial, seed, slot, seen_ms;
     PeoEntityRef target, vehicle;
     PeoVec3 point, last_seen;
-    uint8_t noticed, declined, attended;
+    uint8_t noticed, declined, attended, preset;
 } PeoCalloutInfo;
 
 void mod_callouts_reset(const PeoFrameCtx *ctx);
@@ -28,3 +28,5 @@ int mod_callouts_reply(const PeoFrameCtx *ctx, uint32_t serial, int accept);
 void mod_callouts_detach(void);
 void mod_callouts_complete(const PeoFrameCtx *ctx, uint32_t serial);
 int mod_callouts_opponent(PeoEntityRef ref);
+/* 上岗瞬间提前预设追逐警情，保证切到警察身上即刻有活跃追捕可投入。 */
+int mod_callouts_preset_pursuit(const PeoFrameCtx *ctx, PeoVec3 near_pos);

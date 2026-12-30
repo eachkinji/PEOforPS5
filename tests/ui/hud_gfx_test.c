@@ -14,6 +14,7 @@ static uintptr_t mapped(uint32_t rva);
 
 uint64_t peo_ctrl_page_va;
 void *peo_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
+int peo_language_chinese(void) { return 1; }
 
 static _Alignas(8) uint8_t manager[0x8000], entry[PEO_HUD_GALLERY_STRIDE];
 static void *mgr = manager, *companion = entry;
@@ -339,8 +340,10 @@ static void test_dispatch_draw(void) {
     }
     mod_hud_gfx_panel(&view);
     assert(!mod_hud_gfx_panel_visible() && mod_hud_gfx_is_active());
+    /* 顶部巡逻横条与左侧蓝色调度条已移除，仅菜单与通知层参与绘制 */
+    assert(!dispatch_draw.patrol.count && !dispatch_draw.traffic.count);
     mod_hud_gfx_draw_frame(101);
-    unsigned cost=dispatch_draw.menu.count+dispatch_draw.patrol.count+1;
+    unsigned cost=dispatch_draw.menu.count;
     assert(draws==cost && draws<320 && mod_hud_gfx_panel_visible());
     assert(sheets[0]==23 && last_draw_order==4);
     mod_hud_gfx_draw_frame(101);
@@ -453,17 +456,12 @@ static void test_radio_priority(void) {
     *q=draws=0;
     mod_hud_gfx_draw_frame(610);
     unsigned first=radio_primary_cost();
-    assert(first && draws>first && draws==*q);
-    unsigned traffic=0;
+    assert(first && draws==first && draws==*q);
+    assert(!dispatch_draw.traffic.count && !dispatch_draw.patrol.count);
     for (unsigned i=0;i<draws;++i) {
         /* A police voice alone cannot draw the old radar star sprite. */
         assert(sheets[i]!=17 || sprites[i].u!=192.f/256.f || sprites[i].v!=200.f/256.f);
-        if (quads[i].w*1920.f==480.f) {
-            ++traffic;
-            assert(quads[i].x*1920.f>=790.f); /* dispatch center */
-        }
     }
-    assert(traffic);
     *q=400-first; draws=0;
     mod_hud_gfx_draw_frame(644);
     assert(draws==first && *q==400 && !hud_frames.voice_low);
@@ -889,10 +887,19 @@ int main(void) {
     desk.value[PH_DUTY_SELECTED] = desk.value[PH_DUTY_AT(0,DUTY_TOKEN)] = 22;
     desk.value[PH_DUTY_AT(0,DUTY_STATE)] = DUTY_SEARCH;
     desk.value[PH_DUTY_AT(0,DUTY_METERS)] = 170;
+    mod_hud_gfx_set_duty_takeover(0, 2);
     mod_hud_gfx_set_duty(&desk);
-    assert(!g_vis.duty_badge && !strcmp(g_vis.route_line, "LAST  N 170 M") && draw_duty(1) == 1);
+    assert(!g_vis.duty_badge && radio_duty.active && strstr(radio_duty.unit, "#2") != NULL);
+    /* 验证执勤状态直接点亮左上角无线电执勤卡，不依赖顶部或右下角旧执勤 HUD */
+    ready_bodycam();
+    for (unsigned i = 0; i < DUTY_SHEETS; ++i) dispatch_sheets[i] = g_camera_sheet;
+    for (unsigned i = 0; i < RADIO_SHEETS; ++i) radio_sheets[i] = g_camera_sheet;
+    uint32_t *dq = (uint32_t *)(sprite_queue + (size_t)sprite_write_idx * 0x7D08U + 0x7D00U);
+    *dq = draws = 0;
+    mod_hud_gfx_draw_frame(5000);
+    assert(card_pages && draws > 0 && (radio_sent_mask & (1U << VR_CARD)));
     mod_hud_gfx_set_duty(NULL);
-    assert(!g_vis.duty);
-    puts("PASS selected agency badge, native officer override, rank, last sight and frame budget");
+    assert(!g_vis.duty && !radio_duty.active);
+    puts("PASS selected agency badge, native officer override, rank, last sight and integrated radio duty card");
     return 0;
 }

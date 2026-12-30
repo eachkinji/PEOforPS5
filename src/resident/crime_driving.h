@@ -23,10 +23,13 @@ static int observe_driving(const PeoFrameCtx *ctx, const PeoConfig *cfg,
     int action = mod_callouts_observation(ctx, p->ref);
     int driving = action == CO_WRONGWAY || action == CO_RECKLESS || action == CO_RACING;
     const PeoCalloutInfo *co = mod_callouts_actor(p->ref, p->slot);
+    int preset_chase = ctx->player_on_duty && co->preset && co->stage == 2 && !co->resolved &&
+                       peo_ref_equal(co->target, p->ref) && co->slot == p->slot &&
+                       cfg->ai_enabled;
     int plate = co->id == CO_STOLEN && co->stage == 2 && !co->resolved &&
                 peo_ref_equal(co->target, p->ref) && co->slot == p->slot &&
                 cfg->ai_enabled && cfg->ai_fix_cop_direct_witness;
-    if (!driving && !plate) return 0;
+    if (!driving && !plate && !preset_chase) return 0;
     WitnessReport *r = report_slot(p);
     if ((r && (r->already_filed || (r->waiting && r->crime != PEO_CRIME_DANGEROUS_DRIVING))) ||
         recently_reported(p, ctx->now_ms) || !crime_actor_current(p) ||
@@ -36,7 +39,12 @@ static int observe_driving(const PeoFrameCtx *ctx, const PeoConfig *cfg,
     if (!crime_traffic_driver(p, &car)) return 0;
     CrimeReport report = {.scene=p->pos, .seen_ms=ctx->now_ms, .stars=1,
                           .observed_driving=1, .nonlethal=1};
-    if (plate) {
+    if (preset_chase) {
+        report.source = CR_DUTY;
+        report.crime = co->id == CO_ROBBERY ? PEO_CRIME_ASSAULT_ARMED : PEO_CRIME_DANGEROUS_DRIVING;
+        report.stars = 2;
+        report.nonlethal = co->id == CO_ROBBERY ? 0 : 1;
+    } else if (plate) {
         if (!peo_ref_equal(car, co->vehicle)) return 0;
         report.observer_slot = plate_observer(ctx, p, car);
         if (!report.observer_slot || !crime_traffic_driver(p, &car) ||

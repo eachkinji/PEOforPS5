@@ -537,6 +537,14 @@ static enum TrafficWitness police_impact_seen(const PeoFrameCtx *ctx, const PeoC
     if (!cfg->ai_enabled || !cfg->ai_fix_cop_direct_witness) return TRAFFIC_CIVILIAN;
     int patrol = peo_ref_valid(hit->patrol);
     const PeoPedSnap *v = hit->victim;
+    /* 执勤玩家本人步行被撞，或玩家正在驾驶的警车被撞，直接认定执勤警员亲见 */
+    if (ctx->player_on_duty && !ctx->mission_suspended && !ctx->player_wanted_level) {
+        if (v && (v->is_player || peo_ref_equal(v->ref, ctx->player_ref)))
+            return TRAFFIC_DUTY_PLAYER;
+        if (patrol && peo_ped_is_in_any_vehicle(ctx->player_ref) &&
+            peo_ref_equal(peo_ped_get_vehicle(ctx->player_ref), hit->patrol))
+            return TRAFFIC_DUTY_PLAYER;
+    }
     if (v && v->is_cop && !v->is_dead && !v->is_player && !v->is_partner &&
         peo_law_same_target(v->ref, v->ptr, v->slot) && !peo_ent_is_dead(v->ref) &&
         !peo_ped_is_fatally_injured(v->ref) && (!patrol ||
@@ -560,7 +568,7 @@ static void traffic_impact(const PeoFrameCtx *ctx, const CrimeImpact *hit) {
     const PeoPedSnap *driver = hit->driver, *victim = hit->victim;
     mod_callouts_impact(ctx,driver->ref,hit->vehicle);
     int patrol = peo_ref_valid(hit->patrol);
-    int police = patrol || (victim && victim->is_cop);
+    int police = patrol || (victim && (victim->is_cop || (ctx->player_on_duty && victim->is_player)));
     if (police) {
         int direct = police_impact_seen(ctx, cfg, hit);
         PeoEntityRef current;
@@ -804,6 +812,12 @@ static void observe_crime(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Pe
         r->stars = gun ? cfg->crime_stars_shooting : jack ? cfg->crime_stars_carjack :
                    armed ? 2 : cfg->crime_stars_melee;
         r->cop_witness = jack ? traffic_witness(ctx, cfg, p, NULL) : TRAFFIC_CIVILIAN;
+        if (ctx->player_on_duty && r->player_assault && !ctx->player_wanted_level &&
+            cfg->ai_enabled && cfg->ai_fix_cop_direct_witness) {
+            r->cop_witness = TRAFFIC_DUTY_PLAYER;
+            r->crime = (armed || gun) ? PEO_CRIME_COP_DEADLY : PEO_CRIME_COP_ASSAULT;
+            r->stars = gun ? 3 : 2;
+        }
         float radius = armed_combat ? cfg->crime_gun_witness_radius : cfg->crime_witness_radius;
         if (!begin_testimony(ctx, p, r, radius, civilians)) return;
     }
@@ -905,6 +919,7 @@ void mod_npc_crime_tick(const PeoFrameCtx *ctx) {
         mod_npc_crime_shutdown(ctx);
         return;
     }
+    if (ctx->duty_handoff && peo_ref_valid(g_crime_player)) g_crime_player = ctx->player_ref;
     if (!peo_ref_equal(ctx->player_ref, g_crime_player)) {
         if (peo_ref_valid(g_crime_player)) mod_npc_crime_shutdown(ctx);
         g_crime_player = ctx->player_ref;

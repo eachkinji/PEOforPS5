@@ -204,6 +204,7 @@ void crime_reports_begin(const PeoFrameCtx *ctx, const PeoConfig *cfg, int allow
         crime_reports_reset();
         return;
     }
+    if (ctx->duty_handoff && peo_ref_valid(pending_player)) pending_player = ctx->player_ref;
     if (!peo_ref_equal(pending_player, ctx->player_ref)) crime_reports_reset();
     pending_player = ctx->player_ref;
     attempt_count = 0;
@@ -291,6 +292,7 @@ CrimeDecision crime_reports_offer(const PeoFrameCtx *ctx, const PeoConfig *cfg,
         !peo_ref_valid(p->ref) || !p->slot || !r.crime || r.stars < 1 || r.stars > 5 ||
         (unsigned)r.source > CR_ACCOMPLICE || !report_enabled_for(cfg, &r) ||
         (r.source == CR_CIVILIAN && (!w || !r.testimony))) return denied;
+    if (ctx->duty_handoff && peo_ref_valid(pending_player)) pending_player = ctx->player_ref;
     if (!peo_ref_equal(pending_player, ctx->player_ref)) {
         crime_reports_reset();
         pending_player = ctx->player_ref;

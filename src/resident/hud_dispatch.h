@@ -148,10 +148,12 @@ static void dispatch_focus(const DutyDisplay *d) {
 }
 
 void mod_hud_gfx_panel(const DutyDisplay *d) {
-    DispatchLayer *menu=&dispatch_draw.menu,*patrol=&dispatch_draw.patrol,*notice=&dispatch_draw.notice;
-    DispatchLayer *detail=&dispatch_draw.detail,*traffic=&dispatch_draw.traffic;
-    menu->count=menu->sheets=patrol->count=patrol->sheets=notice->count=notice->sheets=0;
-    detail->count=detail->sheets=traffic->count=traffic->sheets=0;
+    DispatchLayer *menu=&dispatch_draw.menu,*notice=&dispatch_draw.notice;
+    DispatchLayer *detail=&dispatch_draw.detail;
+    menu->count=menu->sheets=notice->count=notice->sheets=0;
+    detail->count=detail->sheets=0;
+    dispatch_draw.patrol.count=dispatch_draw.patrol.sheets=0;
+    dispatch_draw.traffic.count=dispatch_draw.traffic.sheets=0;
     dispatch_draw.focus.count=dispatch_draw.focus.sheets=0;
     dispatch_draw.selectable=0;
     if (!d || !d->open || d->open!=dispatch_draw.open) dispatch_draw.reduced=0;
@@ -162,7 +164,8 @@ void mod_hud_gfx_panel(const DutyDisplay *d) {
     dispatch_draw.open=d ? d->open : 0;
     dispatch_draw.selected=d ? d->index : 0;
     dispatch_draw.tab=d ? d->mdt.tab : 0;
-    dispatch_draw.active=d && (d->active || d->open || d->notice[0]);
+    /* 顶部巡逻横条与左侧蓝色调度条已整合入无线电执勤卡，仅菜单/通知/雷达/文书时激活调度面板层 */
+    dispatch_draw.active=d && (d->open || d->notice[0] || d->shift.active || d->document_open || d->radar.active);
     dispatch_draw.companion=d && (d->shift.active || d->document_open);
     if (!d) return;
     if (d->mdt.open) {
@@ -176,8 +179,6 @@ void mod_hud_gfx_panel(const DutyDisplay *d) {
         if (d->shift.active) dispatch_shift(detail,d);
         else if (d->document_open) dispatch_document(detail,d);
         else if (d->radar.active) dispatch_radar(detail,d);
-        if (d->active) dispatch_patrol(patrol,d);
-        if (d->active && d->radio_count && !d->open) dispatch_traffic(traffic,d);
     }
     if (d->notice[0]) {
         dispatch_quad(notice,670,948,598,54,0,DP_DARK,247);
@@ -194,7 +195,7 @@ static int dispatch_ready(unsigned pages, uint32_t now) {
     return 1;
 }
 
-static int dispatch_paint_at(const DispatchLayer *layer, unsigned *left, float offset) {
+static int dispatch_paint(const DispatchLayer *layer, unsigned *left) {
     if (!layer->count || layer->count>*left) return 0;
     for (unsigned i=0;i<layer->count;++i) {
         const DispatchQuad *q=&layer->quads[i];
@@ -204,15 +205,11 @@ static int dispatch_paint_at(const DispatchLayer *layer, unsigned *left, float o
         const float cell=DUTY_SIDE*.5f;
         float u=k ? (tile%DUTY_GRID)*cell : 4.f;
         float v=k ? (tile/DUTY_GRID)*cell : 4.f, side=k ? cell : 8.f;
-        record_sprite(&dispatch_sheets[k/DUTY_CELLS],q->x+offset,q->y,q->w,q->h,u,v,side,side,
+        record_sprite(&dispatch_sheets[k/DUTY_CELLS],q->x,q->y,q->w,q->h,u,v,side,side,
                       c>>16,(c>>8)&255,c&255,q->alpha);
     }
     *left-=layer->count;
     return 1;
-}
-
-static int dispatch_paint(const DispatchLayer *layer, unsigned *left) {
-    return dispatch_paint_at(layer,left,0.f);
 }
 
 static int dispatch_paint_menu(unsigned *left,uint32_t now_ms) {

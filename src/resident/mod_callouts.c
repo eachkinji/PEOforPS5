@@ -143,6 +143,63 @@ void mod_callouts_complete(const PeoFrameCtx *ctx, uint32_t serial) {
     if (!e->info.site || e->info.resolved) retire(ctx,(unsigned)(e-local_events),"disposed");
 }
 
+int mod_callouts_preset_pursuit(const PeoFrameCtx *ctx, PeoVec3 near_pos) {
+    const PeoConfig *cfg = peo_ctrl() ? &peo_ctrl()->cfg : NULL;
+    if (!ctx || !cfg || !ctx->player_valid || ctx->mission_suspended ||
+        !cfg->ai_enabled || !cfg->crime_enabled || peo_mission_active()) return 0;
+    if (!generator.timed) {
+        generator.player = ctx->player_ref;
+        generator.rng = ctx->now_ms ^ 0x749d58b1U;
+        generator.timed = 1;
+        generator.last = ctx->now_ms;
+        generator.delay = 15000U;
+    }
+    /* 若已有活跃未结事件，立即设为已发现并标记预设，无需额外堆叠场景 */
+    for (unsigned i = 0; i < PEO_SCENE_CAP; ++i) {
+        PeoCalloutInfo *c = &local_events[i].info;
+        if (c->serial && !c->resolved && !c->declined) {
+            c->noticed = 1;
+            if (!c->seen_ms) c->seen_ms = ctx->now_ms;
+            return 1;
+        }
+    }
+    int slot = free_slot();
+    if (slot < 0) return 0;
+    /* 若世界上已有正在进行的 LAW 通缉追捕，优先接入追车增援 */
+    if (peo_law_has_open_cases()) {
+        uint32_t key = callout_scene_join_key(ctx);
+        if (key) {
+            WorldEvent ev = new_event(CO_PURSUIT_JOIN, near_pos, ctx->now_ms);
+            if (materialize(ctx, slot, &ev)) {
+                local_events[slot].info.noticed = 1;
+                local_events[slot].info.preset = 1;
+                local_events[slot].info.seen_ms = ctx->now_ms;
+                peo_logf("[World] preset_pursuit joined open case no=%u", ev.serial);
+                return 1;
+            }
+        }
+    }
+    /* 轮换预设高张力追逐与实战犯罪警情，车辆稀少时自动回退枪战/持械/街头犯罪 */
+    static const int pursuit_kinds[9] = {
+        CO_PURSUIT, CO_ROBBERY, CO_RECKLESS, CO_FUGITIVE,
+        CO_STREET_CLASH, CO_GAS_EXCHANGE, CO_WEAPON, CO_BAG_SNATCH, CO_DISTURBANCE
+    };
+    static uint32_t preset_seq;
+    for (unsigned k = 0; k < 9U; ++k) {
+        int id = pursuit_kinds[(preset_seq + k) % 9U];
+        WorldEvent ev = new_event(id, near_pos, ctx->now_ms);
+        if (materialize(ctx, slot, &ev)) {
+            ++preset_seq;
+            local_events[slot].info.noticed = 1;
+            local_events[slot].info.preset = 1;
+            local_events[slot].info.seen_ms = ctx->now_ms;
+            peo_logf("[World] preset_pursuit started kind=%d no=%u slot=%d", id, ev.serial, slot);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void mod_callouts_reset(const PeoFrameCtx *ctx) {
     for (unsigned i=0; i<PEO_SCENE_CAP; ++i) retire(ctx,i,"world_reset");
     peo_memset(distant,0,sizeof(distant));
@@ -284,6 +341,8 @@ static void advance_event(const PeoFrameCtx *ctx, unsigned i, unsigned mask) {
 
 void mod_callouts_tick(const PeoFrameCtx *ctx) {
     const PeoConfig *cfg=&peo_ctrl()->cfg;
+    if (ctx && ctx->player_valid && ctx->duty_handoff && generator.timed)
+        generator.player = ctx->player_ref;
     for (unsigned i=0; i<PEO_SCENE_CAP; ++i) {
         callout_scene_select(i);
         callout_scene_drain(ctx);

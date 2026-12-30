@@ -371,8 +371,9 @@ static void bind_case(LawCase *c, PeoEntityRef ref, uint32_t incident, uint32_t 
 
 /* 只补有明确指名记录的漏样，优先等回执者。既不驱逐其他角色，也不扩大相机扫描。 */
 void peo_law_restore_targets(PeoFrameCtx *ctx) {
-    if (!ctx || !ctx->player_valid || ctx->mission_suspended ||
-        !peo_ref_equal(world_player, ctx->player_ref)) return;
+    if (!ctx || !ctx->player_valid || ctx->mission_suspended) return;
+    if (ctx->duty_handoff && peo_ref_valid(world_player)) world_player = ctx->player_ref;
+    if (!peo_ref_equal(world_player, ctx->player_ref)) return;
     unsigned budget = 8;
     for (int bound = 0; bound <= 1; ++bound) {
         for (int i = 0; i < LAW_CASES; ++i) {
@@ -421,6 +422,8 @@ static void apply_pending_escalation(const PeoFrameCtx *ctx, const PeoPedSnap *p
 void peo_law_frame_begin(const PeoFrameCtx *ctx) {
     crime_evidence_frame(ctx);
     direct_count = 0;
+    if (ctx && ctx->player_valid && ctx->duty_handoff && peo_ref_valid(world_player))
+        world_player = ctx->player_ref;
     if (!ctx || !ctx->player_valid || !peo_ref_equal(ctx->player_ref, world_player)) {
         peo_memset(cases, 0, sizeof(cases));
         had_circle = cooldown = pending_circle = world_paused = 0;
@@ -1522,13 +1525,46 @@ static void duty_rel_bind_cop(PeoEntityRef player, uint32_t pg, const PeoPedSnap
     peo_ped_set_rel_between(0, pg, cg);
 }
 
+static void duty_rel_bind_group(uint32_t pg, uint32_t cg, int refresh) {
+    if (!cg || cg == pg || cg == PEO_REL_CIVMALE || cg == PEO_REL_CIVFEMALE) return;
+    int empty = -1;
+    for (int i = 0; i < DUTY_REL_MAX; ++i) {
+        DutyRelEntry *e = &g_duty_rels[i];
+        if (e->active) {
+            if (e->cop_group == cg && e->player_group == pg) {
+                if (refresh) {
+                    peo_ped_set_rel_between(0, cg, pg);
+                    peo_ped_set_rel_between(0, pg, cg);
+                }
+                return;
+            }
+        } else if (empty < 0) empty = i;
+    }
+    if (empty < 0) return;
+    g_duty_rels[empty] = (DutyRelEntry){
+        .cop_group = cg, .player_group = pg,
+        .orig_cop_to_player = 3, .orig_player_to_cop = 3, .active = 1
+    };
+    peo_ped_set_rel_between(0, cg, pg);
+    peo_ped_set_rel_between(0, pg, cg);
+}
+
 /* 执勤期间将所有在场警员关系组与玩家绑定为 Companion(0)，并即时化解残留敌意或误伤，
- * 避免玩家掏枪、开火或刮蹭警车时遭 NPC 警员反击；下班/切人/任务暂停时全部恢复。 */
+ * 叠加逐帧犯罪压制与载具免通缉，彻底杜绝同事反应、敌意或误加通缉；下班/切人/任务暂停时全部恢复。 */
 static void duty_protect_from_cops(const PeoFrameCtx *ctx, int refresh_rel) {
     uint32_t pg = peo_ped_get_rel_group(ctx->player_ref);
     if (!pg) pg = PEO_REL_PLAYER;
     if (g_duty_rel_player_group && g_duty_rel_player_group != pg) duty_rel_restore();
     g_duty_rel_player_group = pg;
+    peo_player_suppress_crime_this_frame(ctx->player_ref);
+    if (peo_ped_is_in_any_vehicle(ctx->player_ref)) {
+        PeoEntityRef car = peo_ped_get_vehicle(ctx->player_ref);
+        if (peo_ref_valid(car)) peo_veh_set_influences_wanted(car, 0);
+    }
+    /* 预绑定引擎内置执法关系组，确保远近同事从第一帧即保持绝对同伴关系 */
+    duty_rel_bind_group(pg, peo_joaat("COP"), refresh_rel);
+    duty_rel_bind_group(pg, peo_joaat("SECURITY_GUARD"), refresh_rel);
+    duty_rel_bind_group(pg, peo_joaat("ARMY"), refresh_rel);
     if (ctx->witness_cops && ctx->witness_cop_count > 0) {
         int wn = ctx->witness_cop_count;
         if (wn > PEO_MAX_SCANNED_PEDS) wn = PEO_MAX_SCANNED_PEDS;
@@ -1560,19 +1596,45 @@ static void duty_protect_from_cops(const PeoFrameCtx *ctx, int refresh_rel) {
     }
 }
 
+static uint32_t g_shield_rel_group;
+
 static void set_player_shield(enum PlayerShield next, uint32_t now) {
     if (next != SHIELD_DUTY && g_duty_rel_player_group) duty_rel_restore();
     if (next == g_shield_active &&
         (!next || now - g_shield_apply_ms < PLAYER_SHIELD_REFRESH_MS)) return;
     PeoEntityRef owner = g_shield_player;
     if (!peo_ref_valid(owner) || !peo_ent_exists(owner)) {
+        if (g_shield_active == SHIELD_DUTY && next != SHIELD_DUTY) {
+            peo_player_set_max_wanted(5);
+            if (g_shield_rel_group) {
+                peo_ped_set_rel_group_affects_wanted(g_shield_rel_group, 1);
+                g_shield_rel_group = 0;
+            }
+        }
         g_shield_active = SHIELD_OFF;
         return;
     }
     int protect = next != SHIELD_OFF;
+    int duty = next == SHIELD_DUTY;
     peo_law_set_all_police_ignore_ped(owner, protect);
     peo_law_set_wanted_action_ignored(owner, protect);
     peo_law_suppress_reactions_to_ped(owner, protect);
+    peo_player_set_police_ignore(owner, duty);
+    if (duty) {
+        uint32_t rel = peo_ped_get_rel_group(owner);
+        if (!rel) rel = PEO_REL_PLAYER;
+        if (g_shield_rel_group && g_shield_rel_group != rel)
+            peo_ped_set_rel_group_affects_wanted(g_shield_rel_group, 1);
+        g_shield_rel_group = rel;
+        peo_player_set_max_wanted(0);
+        peo_ped_set_rel_group_affects_wanted(rel, 0);
+    } else if (g_shield_active == SHIELD_DUTY) {
+        peo_player_set_max_wanted(5);
+        if (g_shield_rel_group) {
+            peo_ped_set_rel_group_affects_wanted(g_shield_rel_group, 1);
+            g_shield_rel_group = 0;
+        }
+    }
     g_shield_active = next;
     g_shield_apply_ms = now;
 }

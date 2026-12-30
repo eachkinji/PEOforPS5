@@ -10,13 +10,13 @@
 #define INTERCEPT_INTERVAL 500U
 #define INTERCEPT_COOLDOWN 20000U
 #define PATROL_DRIVE_BYPASS 0x00110214U
-#define RESUME_STOP_MS 2200U
-#define RESUME_DIVERGE_MS 3200U
-#define RESUME_RETRY_MS 3500U
-#define RESUME_SEARCH_MS 25000U
-#define BYPASS_HOLD_MS 3200U
-#define FOOT_REISSUE_MS 2500U
-#define RECRUIT_RADIUS_SQ (160.f * 160.f)
+#define RESUME_STOP_MS 1700U
+#define RESUME_DIVERGE_MS 2400U
+#define RESUME_RETRY_MS 2600U
+#define RESUME_SEARCH_MS 28000U
+#define BYPASS_HOLD_MS 2600U
+#define FOOT_REISSUE_MS 2200U
+#define RECRUIT_RADIUS_SQ (210.f * 210.f)
 #define DISMOUNT_DIST_SQ (26.f * 26.f)
 #define REBOARD_DIST_SQ (32.f * 32.f)
 
@@ -42,7 +42,7 @@ typedef struct {
     PeoVec3 origin, goal, prev_seen, lead;
     float closest_sq;
     unsigned issued, attempts;
-    uint8_t mode, recruited, dismounted, has_prev;
+    uint8_t mode, recruited, dismounted, has_prev, tuned;
 } PatrolResume;
 
 static struct {
@@ -224,6 +224,32 @@ static PeoVec3 patrol_bypass_point(PeoVec3 pos, PeoVec3 lead) {
     return pos;
 }
 
+/* 按追车梯队序号分配贴尾 PIT / 侧翼包抄 / 后方压阵间距与警车动力补偿，防止全员堆尾追尾 */
+static void tune_patrol_pursuit(const PeoPedSnap *cop, PeoEntityRef patrol,
+                                PatrolResume *r, int stars) {
+    unsigned rank = 0;
+    for (unsigned i = 0; i < PATROL_TRACK_MAX; ++i) {
+        const PatrolResume *other = &g_intercept.cars[i];
+        if (!other->slot || other == r) continue;
+        if (other->seen.incident == r->seen.incident &&
+            peo_ref_equal(other->seen.driver, r->seen.driver)) {
+            if (other < r) ++rank;
+        }
+    }
+    float ideal_dist = rank == 0 ? 5.5f : rank == 1 ? 13.0f : 22.0f;
+    int flags = rank == 0 ? (1 | 2 | 16 | 32) : rank == 1 ? (1 | 4 | 16) : (1 | 16);
+    peo_task_set_chase_ideal_dist(cop->ref, ideal_dist);
+    peo_task_set_chase_behavior(cop->ref, flags, 1);
+    if (!r->tuned) {
+        float star_bonus = stars >= 4 ? 0.08f : stars >= 2 ? 0.04f : 0.0f;
+        float power = (rank == 0 ? 1.32f : rank == 1 ? 1.26f : 1.22f) + star_bonus;
+        float top   = (rank == 0 ? 28.0f : rank == 1 ? 22.0f : 18.0f) + (stars >= 3 ? 6.0f : 0.0f);
+        peo_veh_set_cheat_power(patrol, power);
+        peo_veh_modify_top_speed(patrol, top);
+        r->tuned = 1;
+    }
+}
+
 static void record_patrol_order(const PeoPedSnap *cop, const PeoPedSnap *p, uint32_t now) {
     *police_assignment_last(cop->ref, now) = (PatrolResponse){
         .cop = cop->ref, .cop_slot = cop->slot, .target = p->ref, .target_slot = p->slot,
@@ -372,7 +398,7 @@ static int resume_patrol(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Peo
             r->goal = bypass;
             r->mode = PM_BYPASS;
             r->bypass_ms = now;
-            peo_task_veh_drive_to_dest(cop->ref, patrol, bypass, 38.f, PATROL_DRIVE_BYPASS);
+            peo_task_veh_drive_to_dest(cop->ref, patrol, bypass, 52.f, PATROL_DRIVE_BYPASS);
             if (cfg->debug_log)
                 peo_logf("[Patrol] chase_bypass id=0x%X cop=0x%X slot=0x%X stall=%d div=%d t=%u",
                          p->incident_id, cop->slot, p->slot, stalled, diverging, now);
@@ -382,6 +408,7 @@ static int resume_patrol(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Peo
             r->closest_sq = gap;
             r->progress_ms = now;
             peo_task_veh_chase(cop->ref, p->ref);
+            tune_patrol_pursuit(cop, patrol, r, p->wanted_level);
             if (cfg->debug_log)
                 peo_logf("[Patrol] chase id=0x%X cop=0x%X slot=0x%X recruit=%u t=%u",
                          p->incident_id, cop->slot, p->slot, (unsigned)r->recruited, now);
@@ -390,11 +417,11 @@ static int resume_patrol(const PeoFrameCtx *ctx, const PeoConfig *cfg, const Peo
         r->goal = r->seen.pos;
         r->mode = PM_BYPASS;
         r->bypass_ms = now;
-        peo_task_veh_drive_to_dest(cop->ref, patrol, r->goal, 34.f, PATROL_DRIVE_BYPASS);
+        peo_task_veh_drive_to_dest(cop->ref, patrol, r->goal, 42.f, PATROL_DRIVE_BYPASS);
     } else {
         r->goal = r->seen.pos;
         r->mode = PM_SEARCH;
-        peo_task_veh_drive_to_dest(cop->ref, patrol, r->goal, 32.f, PATROL_DRIVE_BYPASS);
+        peo_task_veh_drive_to_dest(cop->ref, patrol, r->goal, 44.f, PATROL_DRIVE_BYPASS);
         if (cfg->debug_log)
             peo_logf("[Patrol] search id=0x%X cop=0x%X slot=0x%X t=%u",
                      p->incident_id, cop->slot, p->slot, now);
@@ -530,7 +557,7 @@ static void assisted_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
                 peo_ref_equal(r->seen.driver, p->ref) && ctx->now_ms - r->sampled <= 2500U)
                 ++chasers;
         }
-        int want = p->wanted_level >= 3 ? 4 : p->wanted_level == 2 ? 3 : 2;
+        int want = p->wanted_level >= 4 ? 5 : p->wanted_level >= 2 ? 4 : 2;
         if (chasers >= want) continue;
         const PeoPedSnap *best = NULL;
         PeoEntityRef best_car = {0};
@@ -582,6 +609,9 @@ void pursuit_intercept_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {
             g_intercept.count = g_intercept.sampled = 0;
         }
         return;
+    }
+    if (ctx->duty_handoff && peo_ref_valid(g_intercept.owner)) {
+        g_intercept.owner = ctx->player_ref;
     }
     if (g_intercept.assisting != assist || !peo_ref_equal(ctx->player_ref, g_intercept.owner)) {
         pursuit_intercept_reset();

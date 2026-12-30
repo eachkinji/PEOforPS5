@@ -12,7 +12,7 @@
 #define PEO_CTRL_VERSION    23U
 
 #ifndef PEO_VERSION_STR
-#define PEO_VERSION_STR     "v1.50.2"
+#define PEO_VERSION_STR     "v1.51.0"
 #endif
 
 /* 远程命令枚举（由网页 UI 或手柄写入，驻留模块在脚本主循环消费） */
@@ -415,10 +415,10 @@ static inline void peo_config_set_defaults(PeoConfig *c) {
     c->crime_retry_ms = 30000;
     c->crime_notify_cd_ms = 5000;
     c->crime_melee_range = 6.0f;
-    c->pursuit_step12_sec = 45;
-    c->pursuit_step23_sec = 100;
-    c->pursuit_step34_sec = 120;
-    c->pursuit_step45_sec = 150;
+    c->pursuit_step12_sec = 35;
+    c->pursuit_step23_sec = 55;
+    c->pursuit_step34_sec = 75;
+    c->pursuit_step45_sec = 95;
     c->pursuit_max_requests = 0;
     c->pursuit_escape_reissue_ms = 0;
     c->pursuit_escape_speed = 0.0f;

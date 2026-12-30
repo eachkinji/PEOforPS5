@@ -27,6 +27,7 @@ typedef struct DutyUnit {
     uint64_t model;
     uint32_t slot;
     int state;
+    uint8_t adopted;
 } DutyUnit;
 
 typedef struct GarageSearch {
@@ -47,6 +48,7 @@ static struct {
     PeoEntityRef ride, last_target;
     enum BuddyOrder last_order;
     uint32_t ordered_ms, retry_ms;
+    uint8_t auto_partner_pending;
 } fleet;
 
 /* A late return can belong to the previous shift. Its queue owns the model
@@ -165,7 +167,7 @@ static void release_unit(DutyUnit *unit, const PeoFrameCtx *ctx) {
     if (peo_ref_equal(fleet.player, ctx->player_ref) && current(unit) &&
         !peo_ref_equal(unit->ref, ctx->player_ref) && !peo_ref_equal(unit->ref, ctx->partner_ref)) {
         if (unit == &fleet.car) peo_veh_set_no_longer_needed(unit->ref);
-        else peo_ped_set_no_longer_needed(unit->ref);
+        else if (!unit->adopted) peo_ped_set_no_longer_needed(unit->ref);
     }
     *unit = (DutyUnit){0};
 }
@@ -544,6 +546,89 @@ int duty_fleet_command(const PeoFrameCtx *ctx, int field, int role) {
     return 1;
 }
 
+void duty_fleet_adopt_or_request_partner(const PeoFrameCtx *ctx, int role) {
+    if (!available(ctx, role) || fleet.deferred) return;
+    if (fleet.player.lo && !peo_ref_equal(fleet.player, ctx->player_ref)) {
+        drain_fleet(ctx);
+        if (fleet.deferred) return;
+    }
+    fleet.player = ctx->player_ref;
+    fleet.role = role;
+    if (fleet.buddy.state == DUTY_UNIT_READY && current(&fleet.buddy) && !peo_ent_is_dead(fleet.buddy.ref)) {
+        fleet.auto_partner_pending = 0;
+        return;
+    }
+    if (fleet.buddy.state == DUTY_UNIT_PENDING) return;
+
+    /* 1. 优先收编玩家当前警车内同乘的存活真实警员 */
+    if (peo_ped_is_in_any_vehicle(ctx->player_ref)) {
+        PeoEntityRef car = peo_ped_get_vehicle(ctx->player_ref);
+        if (peo_ref_valid(car) && peo_ent_exists(car)) {
+            int seats = peo_veh_seat_count(car);
+            if (seats < 2 || seats > 16) seats = 4;
+            for (int seat = 0; seat < seats - 1; ++seat) {
+                PeoEntityRef rider = peo_veh_ped_in_seat(car, seat);
+                if (!peo_ref_valid(rider) || peo_ref_equal(rider, ctx->player_ref) ||
+                    peo_ref_equal(rider, ctx->partner_ref) || !peo_ent_exists(rider) ||
+                    peo_ent_is_dead(rider)) continue;
+                void *rptr = peo_resolve_entity_ref(&rider);
+                if (!rptr || !peo_ped_is_cop_fast(rptr, rider)) continue;
+                uint64_t rmodel = peo_ent_model(rider);
+                uint32_t rslot = peo_entity_slot(rptr);
+                fleet.buddy = (DutyUnit){ .ref = rider, .model = rmodel, .slot = rslot,
+                                          .state = DUTY_UNIT_READY, .adopted = 1 };
+                fleet.ride = car;
+                fleet.auto_partner_pending = 0;
+                peo_logf("[Fleet] 自动收编同车真实警员为搭档 slot=0x%X seat=%d", rslot, seat);
+                return;
+            }
+        }
+    }
+
+    /* 2. 其次收编 25 米内空闲存活的真实警员 */
+    const PeoPedSnap *best = NULL;
+    float best_d2 = 25.0f * 25.0f;
+    for (int i = 0; i < ctx->ped_count; ++i) {
+        const PeoPedSnap *p = &ctx->peds[i];
+        if (!p->is_cop || p->is_dead || p->is_player || p->is_partner ||
+            p->is_cuffed || p->is_being_arrested || !p->slot || !peo_ref_valid(p->ref)) continue;
+        if (peo_ref_equal(p->ref, ctx->player_ref) || peo_ref_equal(p->ref, ctx->partner_ref)) continue;
+        if (peo_is_cop_in_arrest_session(p->slot)) continue;
+        float d2 = peo_dist_sq(p->pos, ctx->player_pos);
+        if (d2 < best_d2 && peo_ent_exists(p->ref) && !peo_ent_is_dead(p->ref)) {
+            best_d2 = d2;
+            best = p;
+        }
+    }
+    if (best) {
+        uint64_t bmodel = peo_ent_model(best->ref);
+        fleet.buddy = (DutyUnit){ .ref = best->ref, .model = bmodel, .slot = best->slot,
+                                  .state = DUTY_UNIT_READY, .adopted = 1 };
+        fleet.ride = best->in_vehicle ? peo_ped_get_vehicle(best->ref) : (PeoEntityRef){0};
+        fleet.auto_partner_pending = 0;
+        peo_logf("[Fleet] 自动收编附近真实警员为搭档 slot=0x%X dist=%.1f", best->slot, (double)peo_dist(best->pos, ctx->player_pos));
+        return;
+    }
+
+    /* 3. 周边无现成真实警员时，记为待自动配队（低速或下车后立即自动生成同机构搭档） */
+    if (ctx->duty_agency < 3 && !peo_ent_interior(ctx->player_ref) &&
+        peo_ent_speed(ctx->player_ref) <= 5.0f) {
+        uint64_t model = officers[ctx->duty_agency][role == DUTY_ROLE_SWAT];
+        if (peo_model_is_ped(model)) {
+            fleet.buddy.model = model;
+            if (start_recruit(ctx) >= 0) {
+                fleet.requested_ms = ctx->now_ms;
+                fleet.buddy.state = DUTY_UNIT_PENDING;
+                fleet.buddy.adopted = 0;
+                fleet.auto_partner_pending = 0;
+                peo_logf("[Fleet] 周边无现成同事，已自动申请同机构搭档");
+                return;
+            }
+        }
+    }
+    fleet.auto_partner_pending = 1;
+}
+
 void duty_fleet_update(const PeoFrameCtx *ctx, int role, PeoEntityRef suspect) {
     /* Finishing a shift may precede receipt of a confirmed order. */
     verify_delivery(ctx);
@@ -552,6 +637,10 @@ void duty_fleet_update(const PeoFrameCtx *ctx, int role, PeoEntityRef suspect) {
         !peo_ref_equal(fleet.player, ctx->player_ref)) {
         drain_fleet(ctx);
         return;
+    }
+    if (fleet.auto_partner_pending && !fleet.buddy.state &&
+        peo_ent_speed(ctx->player_ref) <= 5.0f && !peo_ent_interior(ctx->player_ref)) {
+        duty_fleet_adopt_or_request_partner(ctx, role);
     }
     if (fleet.vehicle.model_key) collect_car(ctx);
     else if (fleet.car.state == DUTY_UNIT_PENDING) find_parking(ctx);

@@ -123,6 +123,21 @@ static int traffic_patrols(const PeoFrameCtx *ctx, TrafficPatrol cars[TRAFFIC_PA
     }
     if (!nearby && ctx->player_on_duty && traffic_near_driver(ctx, ctx->player_pos))
         nearby = &ctx->player_pos;
+    /* 执勤玩家正在驾驶警车时，必须将玩家警车纳入实时防冲撞监控 */
+    if (ctx->player_on_duty && count < TRAFFIC_PATROLS && peo_ref_valid(ctx->player_ref) &&
+        peo_ped_is_in_any_vehicle(ctx->player_ref)) {
+        PeoEntityRef pcar = peo_ped_get_vehicle(ctx->player_ref);
+        if (!traffic_patrol_known(cars, count, pcar) && traffic_patrol_valid(pcar)) {
+            const PeoPedSnap *psnap = NULL;
+            for (int i = 0; i < ctx->ped_count; ++i) {
+                if (ctx->peds[i].is_player || peo_ref_equal(ctx->peds[i].ref, ctx->player_ref)) {
+                    psnap = &ctx->peds[i];
+                    break;
+                }
+            }
+            cars[count++] = (TrafficPatrol){pcar, peo_ent_coords(pcar), psnap};
+        }
+    }
     if (!nearby || count == TRAFFIC_PATROLS) return count;
     if (!g_parked_sampled || ctx->now_ms - g_parked_ms >= 1000U) {
         g_parked_count = peo_find_police_vehicles(*nearby, 32.f, g_parked, TRAFFIC_PATROLS);

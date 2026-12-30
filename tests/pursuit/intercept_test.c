@@ -97,6 +97,18 @@ void peo_task_veh_chase(PeoEntityRef cop, PeoEntityRef target) {
     assert(cop.lo == COP && target.lo == FUGITIVE && !busy);
     ++chases;
 }
+void peo_task_set_chase_behavior(PeoEntityRef ped, int flag, int enable) {
+    assert(ped.lo == COP && flag != 0 && enable == 1);
+}
+void peo_task_set_chase_ideal_dist(PeoEntityRef ped, float dist) {
+    assert(ped.lo == COP && dist > 0.f);
+}
+void peo_veh_set_cheat_power(PeoEntityRef veh, float mult) {
+    assert(veh.lo == PATROL && mult >= 1.f);
+}
+void peo_veh_modify_top_speed(PeoEntityRef veh, float pct) {
+    assert(veh.lo == PATROL && pct >= 0.f);
+}
 void peo_veh_set_siren_ai(PeoEntityRef car, int on) {
     assert(car.lo == PATROL);
     if (on) ++sirens;
@@ -165,9 +177,9 @@ static void test_assisted(void) {
     /* 1) Stalled same-incident patrol initiates TASK_VEHICLE_CHASE, switches to
      * bypass when still stuck, and reconnects chase after bypass completes. */
     assist_start();
-    for (int i=1; i<=4; ++i) step(500,-5.f*i);
+    for (int i=1; i<=3; ++i) step(500,-5.f*i);
     assert(!chases && !routes);
-    step(500,-30.f); /* 2500ms >= RESUME_STOP_MS (2200ms) */
+    step(500,-20.f); /* 2000ms >= RESUME_STOP_MS (1700ms) */
     assert(chases==1 && !routes && sirens==1 && !halts);
     /* Still stalled -> switches to high-speed bypass route, then reconnects chase. */
     for (int i=1; i<=7; ++i) step(500,-30.f-5.f*i);

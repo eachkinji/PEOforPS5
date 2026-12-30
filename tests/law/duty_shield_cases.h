@@ -15,6 +15,8 @@ static void duty_shield_start(void) {
 static void test_duty_shield(void) {
     duty_shield_start();
     assert(shield_ignore && shield_suppress && shield_action); /* Same frame as sign-in. */
+    assert(mock_max_wanted == 0 && mock_police_ignore == 1 && mock_rel_affects_wanted == 0 &&
+           mock_suppress_crime >= 1);
     entities[1].armed = 0;
     frame.active_incidents = 1;
     frame.now_ms += PLAYER_SHIELD_REFRESH_MS - 1;
@@ -39,6 +41,7 @@ static void test_duty_shield(void) {
     entities[1].native_case = entities[1].shooting = 0;
     assert(mod_duty_command(&frame, PH_DUTY_SET, duty_model()[PH_DUTY_KEY]));
     assert(!frame.player_on_duty && !shield_ignore && !shield_action && !shield_suppress);
+    assert(mock_max_wanted == 5 && mock_police_ignore == 0 && mock_rel_affects_wanted == 1);
     frame.player_wanted_level = 1;
     mod_duty_update(&frame);
     peo_law_update_player_shield(&frame);

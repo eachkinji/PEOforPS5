@@ -72,6 +72,9 @@ typedef struct PeoFrameCtx {
     uint8_t      mission_suspended;
     uint8_t      player_on_duty;         /* 当轮玩家警员身份，绝不作为 AI 警员分配 */
     uint8_t      duty_agency;
+    uint8_t      duty_handoff;           /* 本帧刚完成执勤接管/阵亡换警，各模块无缝续接案件不清空 */
+    uint8_t      duty_switching;         /* 高空角色切换镜头播放中 */
+    uint8_t      duty_takeover_active;   /* 当前操控的是接管的真实警员 */
     uint32_t     active_incidents;
     int          ped_count;
     int          cop_count;
@@ -203,6 +206,7 @@ int peo_camera_vehicle_current(const PeoCameraVehicle *v);
 uint64_t     peo_pick_loaded_civilian_model(const PeoFrameCtx *ctx);
 #define PEO_DUTY_BUDDY_TAG 7U
 #define PEO_UNIFORM_TAG 8U
+#define PEO_TAKEOVER_TAG 9U
 void         peo_async_ped_cancel(PeoAsyncPedSpawn *req);
 /* 1 受理，0 已有请求或全局冷却，-1 参数或世界状态无效 */
 int          peo_async_ped_start(PeoAsyncPedSpawn *req, const PeoFrameCtx *ctx,
@@ -261,8 +265,21 @@ void         peo_audio_sb_sound_play(int32_t sound_id);
 int          peo_audio_sb_sound_is_playing(int32_t sound_id);
 void         peo_audio_sb_sound_stop(int32_t sound_id);
 void         peo_audio_sb_sound_cleanup(int32_t sound_id);
-int          peo_audio_music_trigger(const char *event_name);
-int          peo_audio_music_cancel(const char *event_name);
+
+/* 游戏原版动态通缉音乐接口（直连 PS5 01.002.001 g_MusicManager 区域通缉配乐表） */
+enum PeoWantedMusicTier {
+    PEO_WANTED_MUSIC_STOP   = 0, /* 停止/摆脱通缉配乐 (+0x24) */
+    PEO_WANTED_MUSIC_SEARCH = 1, /* 警情调查/失视搜寻 (+0x28) */
+    PEO_WANTED_MUSIC_STAR1  = 2, /* 1 星通缉追捕 (+0x2C) */
+    PEO_WANTED_MUSIC_STAR2  = 3, /* 2 星通缉追捕 (+0x30) */
+    PEO_WANTED_MUSIC_STAR3  = 4, /* 3 星通缉追捕 (+0x34) */
+    PEO_WANTED_MUSIC_STAR4  = 5, /* 4 星通缉追捕 (+0x38) */
+    PEO_WANTED_MUSIC_STAR5  = 6  /* 5 星通缉追捕 (+0x3C) */
+};
+int          peo_audio_music_is_playing(void);
+int          peo_audio_wanted_music_play(uint8_t tier, int init_score);
+int          peo_audio_wanted_music_stop(void);
+void         peo_audio_wanted_music_invalidate(void);
 
 /* 游戏原版语音引擎接口（无自拟字幕，触发游戏原版语音、口型与自带字幕） */
 uint32_t     peo_speech_get_ped_voice_hash(void *ped_ptr);
@@ -454,7 +471,24 @@ void         peo_task_veh_drive_wander(PeoEntityRef ped, PeoEntityRef veh, float
 void         peo_task_veh_flee_coord(PeoEntityRef ped, PeoEntityRef veh, PeoVec3 from_pos, float speed);
 void         peo_task_veh_temp_action(PeoEntityRef ped, PeoEntityRef veh, int action, int time_ms);
 void         peo_task_knocked_out_duration(PeoEntityRef ped, int ms);
+void         peo_task_wake_knocked_out(PeoEntityRef ped);
 int          peo_task_request_getup(PeoEntityRef ped);
+
+/* 原版脚本动画与实体附着封装（供双人拘捕场景与脱附清理使用） */
+int          peo_anim_dict_ready(uint32_t dict_hash);
+void         peo_anim_dict_remove(uint32_t dict_hash);
+int          peo_anim_play(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash,
+                           float from_phase, float rate, float blend_in, float blend_out,
+                           uint32_t flags, int under);
+int          peo_anim_is_playing(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash);
+float        peo_anim_current_time(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash);
+void         peo_anim_stop(PeoEntityRef ent, uint32_t dict_hash, uint32_t clip_hash);
+void         peo_ent_attach_to_entity(PeoEntityRef child, PeoEntityRef parent, int bone,
+                                      PeoVec3 offset, PeoVec3 rot_rad);
+void         peo_ent_detach(PeoEntityRef ent);
+int          peo_ent_is_attached(PeoEntityRef ent);
+void         peo_ent_set_no_collision(PeoEntityRef a, PeoEntityRef b, int this_frame_only);
+void         peo_ped_set_can_ragdoll(PeoEntityRef ped, int enable);
 
 int          peo_veh_seat_free(PeoEntityRef veh, int seat);
 PeoEntityRef peo_veh_ped_in_seat(PeoEntityRef veh, int seat);
@@ -466,7 +500,75 @@ void         peo_veh_stop_halt(PeoEntityRef veh);
 
 int32_t      peo_blip_add_radius(uint32_t style_hash, PeoVec3 pos, float radius);
 int          peo_blip_exists(int32_t blip);
+PeoVec3      peo_blip_get_coords(int32_t blip);
+int          peo_find_safehouse_pos(PeoVec3 ref_pos, PeoVec3 *out_pos);
 void         peo_blip_set_coords(int32_t blip, PeoVec3 pos);
 void         peo_blip_add_modifier(int32_t blip, uint32_t mod_hash);
 void         peo_blip_remove_modifier(int32_t blip, uint32_t mod_hash);
 void         peo_blip_remove(int32_t blip);
+
+/* ==================== 真实警员接管、NPC 血量、绝对零通缉、高空切镜与追逐增强 ==================== */
+void         peo_player_switch_start(PeoEntityRef from_ped, PeoEntityRef to_ped, uint32_t flags);
+void         peo_player_switch_stop(void);
+int          peo_player_switch_in_progress(void);
+int          peo_player_switch_state(void);
+void         peo_takeover_set_switch_guard(int active);
+int          peo_find_real_officer_in_pool(const PeoFrameCtx *ctx, PeoVec3 anchor,
+                                           PeoEntityRef orig_ref, PeoEntityRef dead_ref,
+                                           uint32_t dead_slot, int prefer_agency,
+                                           PeoEntityRef *out_ref, uint32_t *out_slot, PeoVec3 *out_pos);
+int          peo_player_change_ped(PeoEntityRef ped, int keep_scripted_tasks);
+int          peo_player_is_dead(void);
+void         peo_ped_clear_walk_style(PeoEntityRef ped);
+uint32_t     peo_ped_get_personality(PeoEntityRef ped);
+void         peo_ped_set_personality(PeoEntityRef ped, uint32_t hash);
+int          peo_ped_get_config_flag(PeoEntityRef ped, int flag);
+uint32_t     peo_ped_get_brawling_style(PeoEntityRef ped);
+void         peo_ped_set_brawling_style(PeoEntityRef ped, uint32_t hash);
+uint32_t     peo_ped_get_interact_personality(PeoEntityRef ped);
+void         peo_ped_set_interact_personality(PeoEntityRef ped, uint32_t hash);
+
+int          peo_ent_get_health(PeoEntityRef ent);
+void         peo_ent_set_health(PeoEntityRef ent, int hp);
+void         peo_ent_set_max_health(PeoEntityRef ent, int max_hp);
+int          peo_ped_get_max_health(PeoEntityRef ped);
+void         peo_ped_set_max_health(PeoEntityRef ped, int max_hp);
+void         peo_player_set_health_recharge_mult(float mult);
+void         peo_ped_set_health_recharge_mult(PeoEntityRef ped, float mult);
+void         peo_player_set_ai_defense_mult(float mult);
+void         peo_player_set_defense_type_mult(int type, float mult);
+void         peo_ped_set_to_player_weapon_dmg_mult(PeoEntityRef ped, float mult);
+
+void         peo_player_set_police_ignore(PeoEntityRef ped, int ignore);
+void         peo_player_set_max_wanted(int max_stars);
+void         peo_player_suppress_crime_this_frame(PeoEntityRef ped);
+void         peo_veh_set_influences_wanted(PeoEntityRef veh, int influences);
+
+PeoVec3      peo_cam_gameplay_coord(void);
+PeoVec3      peo_cam_gameplay_rot(void);
+float        peo_cam_gameplay_fov(void);
+int          peo_cam_create(PeoVec3 pos, PeoVec3 rot, float fov);
+int          peo_cam_exists(int cam);
+void         peo_cam_set_coord(int cam, PeoVec3 pos);
+void         peo_cam_set_rot(int cam, PeoVec3 rot);
+void         peo_cam_set_fov(int cam, float fov);
+void         peo_cam_point_at_coord(int cam, PeoVec3 target);
+void         peo_cam_point_at_entity(int cam, PeoEntityRef target, PeoVec3 offset);
+void         peo_cam_set_active(int cam, int active);
+void         peo_cam_set_active_with_interp(int cam_to, int cam_from, int duration_ms, int ease_loc, int ease_rot);
+int          peo_cam_is_interpolating(int cam);
+void         peo_cam_render_script(int render, int ease, int ease_ms);
+void         peo_cam_stop_catch_up(float dist, int blend_type);
+void         peo_cam_destroy(int cam);
+void         peo_streaming_set_focus_pos(PeoVec3 pos, PeoVec3 vel);
+void         peo_streaming_set_focus_entity(PeoEntityRef ent);
+
+void         peo_task_set_chase_behavior(PeoEntityRef ped, int flag, int enable);
+void         peo_task_set_chase_ideal_dist(PeoEntityRef ped, float dist);
+void         peo_task_set_drive_cruise_speed(PeoEntityRef ped, float speed);
+void         peo_task_set_drive_style(PeoEntityRef ped, uint32_t style);
+void         peo_task_flee_coord(PeoEntityRef ped, PeoVec3 from_pos, int flee_type, int time_ms);
+void         peo_task_flee_ped(PeoEntityRef ped, PeoEntityRef threat, int flee_type, int time_ms);
+void         peo_veh_modify_top_speed(PeoEntityRef veh, float pct);
+void         peo_veh_set_cheat_power(PeoEntityRef veh, float mult);
+float        peo_veh_get_engine_health(PeoEntityRef veh);

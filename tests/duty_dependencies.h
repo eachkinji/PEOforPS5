@@ -4,7 +4,37 @@
 #include "duty_field.h"
 #include "duty_fleet.h"
 #include "duty_uniform.h"
+#include "duty_takeover.h"
 static int simulated_dress, simulated_agency, simulated_uniform;
+static int simulated_takeover_active, simulated_takeover_switching, simulated_preset_calls;
+void duty_takeover_reset(const PeoFrameCtx *ctx) {
+    (void)ctx;
+    simulated_takeover_active = simulated_takeover_switching = 0;
+}
+int duty_takeover_begin_shift(const PeoFrameCtx *ctx, int agency, int role,
+                              PeoVec3 focus_hint, int has_focus_hint) {
+    (void)ctx; (void)role; (void)focus_hint; (void)has_focus_hint;
+    simulated_agency = agency;
+    return 1;
+}
+int duty_takeover_begin_exit(const PeoFrameCtx *ctx) { (void)ctx; simulated_takeover_active = 0; return 1; }
+void duty_takeover_tick(PeoFrameCtx *ctx, PeoVec3 focus_hint, int has_focus_hint) {
+    (void)ctx; (void)focus_hint; (void)has_focus_hint;
+}
+int duty_takeover_active(void) { return simulated_takeover_active; }
+int duty_takeover_switching(void) { return simulated_takeover_switching; }
+int duty_takeover_exiting(void) { return 0; }
+int duty_takeover_stage(void) { return simulated_takeover_active ? DT_ACTIVE : DT_IDLE; }
+int duty_takeover_take_handoff(void) { return 0; }
+int duty_takeover_take_started(void) { return 0; }
+int duty_takeover_take_respawned(void) { return 0; }
+int duty_takeover_take_exited(void) { return 0; }
+PeoEntityRef duty_takeover_current_cop(void) { return (PeoEntityRef){0}; }
+PeoEntityRef duty_takeover_origin_player(void) { return (PeoEntityRef){0}; }
+PeoVec3 duty_takeover_target_pos(void) { return (PeoVec3){0}; }
+int duty_takeover_has_target_pos(void) { return 0; }
+uint32_t duty_takeover_officer_count(void) { return 0; }
+int duty_takeover_cop_health_cap(void) { return 120; }
 int duty_uniform_state(void) { return simulated_dress; }
 void duty_uniform_tick(const PeoFrameCtx *ctx) {}
 void duty_uniform_end(const PeoFrameCtx *ctx) { simulated_dress = DRESS_PLAIN; }
@@ -55,6 +85,11 @@ int mod_callouts_reply(const PeoFrameCtx *ctx, uint32_t serial, int accept) {
 }
 void mod_callouts_complete(const PeoFrameCtx *ctx, uint32_t serial) {
     if (serial && simulated_callout.serial == serial) mod_callouts_reset(ctx);
+}
+int mod_callouts_preset_pursuit(const PeoFrameCtx *ctx, PeoVec3 near_pos) {
+    (void)ctx; (void)near_pos;
+    ++simulated_preset_calls;
+    return 1;
 }
 void mod_callouts_publish(const PeoFrameCtx *ctx, PeoPhoneState *out) {
     out->value[PH_CALLOUT_ID] = simulated_callout.accepted ? simulated_callout.id : 0;

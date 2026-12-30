@@ -77,6 +77,7 @@ static void update(const PeoFrameCtx *ctx, int has_anchor, int player, RadioHold
         return;
     }
     int enabled = ctrl->cfg.vcpd_enabled && ctx->player_valid && !ctx->mission_suspended;
+    if (ctx->duty_handoff && peo_ref_valid(g_owner)) g_owner = ctx->player_ref;
     if (!peo_ref_equal(g_owner,ctx->player_ref)) {
         reset_holds();
         g_owner=ctx->player_ref;
