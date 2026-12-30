@@ -58,6 +58,23 @@ static void test_duty_shield(void) {
     frame.player_wanted_level = 1;
     mod_duty_update(&frame);
     assert(!shield_suppress && !shield_ignore && !shield_action && !shield_clears);
+
+    /* On-duty cop relationship-group Companion binding, hostile cop de-escalation & restore. */
+    duty_shield_start();
+    entities[1].rel_group = PEO_REL_PLAYER;
+    mock_rel_cop_to_player = 3;
+    mock_rel_calls = mock_damage_clears = 0;
+    PeoPedSnap *cop = add(3, 8.f, 1);
+    entities[3].rel_group = 0xC0900001U;
+    entities[3].damaged_by = 1;
+    entities[3].fighting = 1; /* hostile toward player */
+    peo_law_update_player_shield(&frame);
+    assert(mock_rel_cop_to_player == 0 && mock_damage_clears >= 1 && entities[3].damaged_by == 0);
+    assert(entities[3].task_clears == 1);
+    /* Signing out must cleanly restore the original cop-player relationship. */
+    assert(mod_duty_command(&frame, PH_DUTY_SET, duty_model()[PH_DUTY_KEY]));
+    assert(!frame.player_on_duty && mock_rel_cop_to_player == 3);
+    (void)cop;
     reset();
-    puts("PASS duty from sign-in to sign-out, native incident, cooldown, actor change, mission isolation");
+    puts("PASS duty from sign-in to sign-out, cop rel immunity, de-escalation, native incident, cooldown, actor change, mission isolation");
 }

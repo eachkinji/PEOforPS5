@@ -85,10 +85,10 @@ static void radio_fit_budget(unsigned left) {
     unsigned old_n=vr.n;
     float dy=vr_pixel(vr.bounds-42);
     vr.n=l->begin;
-    vr_begin(VR_CARD,32,140,300,42);
+    vr_begin(VR_CARD,32,140,VR_CARD_WIDTH,42);
     if (vr_room(VR_FULL_SURFACE,voice+vr.title_end,left))
-        vr_police_panel(vr.now,32,140,300,42,vr.sight);
-    else vr_rect(32,140,300,42,VR_SURFACE,179);
+        vr_police_panel(vr.now,32,140,VR_CARD_WIDTH,42,vr.sight);
+    else vr_rect(32,140,VR_CARD_WIDTH,42,VR_SURFACE,179);
     for (unsigned i=vr.title_start;i<vr.title_end;++i)
         vr.batch[vr.n++]=vr.batch[i];
     l->cost+=head;

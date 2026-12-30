@@ -13,7 +13,7 @@ static struct {
     _Alignas(16) uint64_t padding;
     uintptr_t owner;
     int no_car, wrecked, replaced_slot_on_raise, exit_on_start;
-    int drives, flees;
+    int drives, flees, temp_actions, veh_exits, foot_runs;
     int owned, closed, clears, starts, active_ticks, reinforces, raises, stars, replaced_on_raise;
     int ignored_raises, searching;
     int fleeing, spotted, ragdoll, incapacitated, dead, arrested, combat, shooting, is_gang;
@@ -38,6 +38,20 @@ void peo_task_veh_flee_coord(PeoEntityRef ref, PeoEntityRef vehicle, PeoVec3 pos
     ++sim.drives;
     ++sim.flees;
 }
+void peo_task_veh_temp_action(PeoEntityRef ref, PeoEntityRef vehicle, int action, int time_ms) {
+    assert(peo_ref_equal(sim.seat, ref) && peo_ref_equal(sim.riding, vehicle) && time_ms > 0);
+    ++sim.temp_actions;
+}
+void peo_task_leave_any_vehicle(PeoEntityRef ref, int delay_ms, int flags) {
+    assert(peo_ref_equal(npc, ref));
+    ++sim.veh_exits;
+}
+void peo_task_gang_run_to(PeoEntityRef ref, PeoVec3 dest) {
+    assert(peo_ref_equal(npc, ref));
+    (void)dest;
+    ++sim.foot_runs;
+}
+float peo_sqrtf(float x) { return sqrtf(x); }
 static PeoEntityRef occupied_seat(void) {
     assert(!sim.wrecked && !sim.no_car);
     if (sim.seat_unreadable) return (PeoEntityRef){0};
@@ -629,7 +643,7 @@ static void test_recovering_and_coverage(void) {
 static void test_escape_reissue(void) {
     setup_driver(4);
     tick(250);
-    assert(sim.stars == 4 && sim.drives == 1 && !sim.flees && sim.drive_speed == 20.f);
+    assert(sim.stars == 4 && sim.drives == 1 && !sim.flees && sim.drive_speed == 45.f);
     frame.ped_count = 1;
     frame.peds[0] = (PeoPedSnap){.ref = patrol, .slot = 42U, .is_cop = 1, .pos = parked};
     frame.peds[0].pos.y += 5.f;
@@ -791,6 +805,53 @@ static void test_skip_gang_member(void) {
     puts("PASS pursuit skips active gang members");
 }
 
+static void test_assisted_escape_and_unstuck(void) {
+    /* Mode 4 (ASSISTED) actively drives away from an on-duty player, recovers from
+     * vehicle stalls via alternating reverse-turn temp actions, bails to foot on
+     * repeated pinning without immediately cancelling the exit task, and sprints away. */
+    setup_driver(3);
+    page.cfg.pursuit_response_mode = PEO_RESPONSE_ASSISTED;
+    frame.player_valid = 1;
+    frame.player_ref = (PeoEntityRef){99, 100};
+    frame.player_on_duty = 1;
+    frame.player_pos = (PeoVec3){parked.x + 15.f, parked.y, parked.z};
+    tick(250);
+    assert(sim.drives == 1 && sim.flees == 1 && sim.drive_speed == 40.f &&
+           peo_dist_sq(sim.flee_origin, frame.player_pos) == 0.f);
+
+    /* Pin vehicle (speed = 0, same pos) -> 1st unstuck after 2500ms */
+    sim.car_speed = 0.f;
+    tick(250); /* starts stall timer */
+    tick(2500);
+    assert(sim.temp_actions == 1 && !sim.veh_exits);
+    tick(1250); /* unstuck finishes -> force_reissue */
+    assert(sim.flees == 2 && sim.temp_actions == 1);
+
+    /* Pin again -> 2nd unstuck */
+    tick(250);
+    tick(2500);
+    assert(sim.temp_actions == 2 && !sim.veh_exits);
+    tick(1250);
+    assert(sim.flees == 3);
+
+    /* Pin a 3rd time -> bail to foot; stay in car briefly to confirm bail grace prevents overwrite */
+    tick(250);
+    tick(2500);
+    assert(sim.veh_exits == 1 && sim.temp_actions == 2);
+    tick(500);
+    assert(sim.flees == 3 && sim.drives == 3 && sim.veh_exits == 1);
+
+    /* Suspect steps out of vehicle -> immediate sustained foot sprint escape */
+    sim.riding = (PeoEntityRef){0};
+    sim.seat = (PeoEntityRef){0};
+    frame.peds[0].in_vehicle = 0;
+    sim.speed = 3.0f;
+    tick(250);
+    assert(sim.foot_runs == 1);
+    mod_pursuit_shutdown(&frame);
+    puts("PASS assisted escape, on-duty player fleeing, vehicle unstuck, bail grace and foot sprint");
+}
+
 int main(void) {
     setup_driver(2);
     page.cfg.pursuit_response_mode = PEO_RESPONSE_ASSISTED;
@@ -807,13 +868,14 @@ int main(void) {
     assert(sim.reinforces == 2);
     tick(250);
     assert(sim.reinforces == 3);
-    for (int mode = 1; mode <= 4; ++mode) {
+    for (int mode = 1; mode <= 3; ++mode) {
         setup_driver(2);
         page.cfg.pursuit_response_mode = (uint8_t)mode;
         tick(250);
         tick(15000);
         assert(!sim.drives && !sim.flees);
     }
+    test_assisted_escape_and_unstuck();
     test_recovering_and_coverage();
     test_skip_gang_member();
     test_per_star_steps();

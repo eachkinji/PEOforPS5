@@ -159,11 +159,10 @@ static float vr_voice_plate(VrVoice *p,unsigned slot,uint32_t now,float y) {
     const char *other=m->source?m->text+m->source:"";
     float primary=vr_text_width(m->text,size),secondary=vr_text_width(other,sub);
     float reserve=en?82:68;
-    float tw=vr_max(300,vr_min(500,vr_max(primary,secondary)+reserve+34));
-    if (m->provisional) tw=vr_min(500,48*(int)((tw+47.99f)/48.f));
+    float tw=VR_CARD_WIDTH;
     float th=vr_max(m->provisional?52:20,m->source?size+sub+13:size+5)+16;
     float t=vr_out((now-p->birth)/(p->role_change?140.f:120.f));
-    p->width=p->switching?p->old_w+(tw-p->old_w)*t:tw;
+    p->width=tw;
     p->height=p->switching?p->old_h+(th-p->old_h)*t:th;
     float w=vr_width(p->width,p->progress),h=vr_height(p->height,p->progress);
     float x=32,cy=y+h*.5f, pulse=p->switching && p->role_change?1-t:0;

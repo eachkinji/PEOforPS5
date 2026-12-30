@@ -196,14 +196,14 @@ static int field_flight(const PeoFrameCtx *ctx, const PeoPedSnap *p, PeoEntityRe
     if (fleeing) return 1; /* Keep a live driving task, observe the ignored stop. */
     if (peo_ref_valid(car)) {
         if (field_vehicle(car) && field_seated(p->ref, car, -1))
-            peo_task_veh_flee_coord(p->ref, car, ctx->player_pos, 19.f);
+            peo_task_veh_flee_coord(p->ref, car, ctx->player_pos, 30.f);
     } else {
         PeoVec3 to = escaping.origin;
         float dx = to.x - ctx->player_pos.x, dy = to.y - ctx->player_pos.y;
         float d = peo_sqrtf(dx * dx + dy * dy);
         if (d < .1f) { dx = 1.f; dy = 0.f; d = 1.f; }
-        to.x += 38.f * dx / d;
-        to.y += 38.f * dy / d;
+        to.x += 55.f * dx / d;
+        to.y += 55.f * dy / d;
         peo_task_gang_run_to(p->ref, to);
     }
     return 1;

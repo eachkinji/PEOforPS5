@@ -47,6 +47,14 @@ static struct {
     uint32_t arrived[PEO_UNITS];
 } card;
 
+typedef struct {
+    PeoRadioSummary item[2];
+    float progress[2], head_p;
+    uint32_t pulse_ms[2], last_ms;
+    unsigned pulse_color[2], valid[2], started;
+} VrOtherAnim;
+static VrOtherAnim vr_other;
+
 static void intel_touch(uint32_t now) {
     if (!intel.valid) card.initialized=0;
     intel.valid=1;
@@ -57,6 +65,7 @@ static void intel_clear(void) {
     peo_memset(&intel,0,sizeof(intel));
     peo_memset(&card,0,sizeof(card));
     peo_memset(&roster,0,sizeof(roster));
+    peo_memset(&vr_other,0,sizeof(vr_other));
     card_pages=0;
 }
 
@@ -224,7 +233,7 @@ void mod_hud_radio_case(const PeoRadioCase *snapshot,uint32_t now) {
         /* A closed case can stay in the source list for several seconds. */
         if (!player && snapshot->count && vr_key(snapshot)==vr_key(old)) {
             unsigned i=0;
-            while (i<snapshot->count && snapshot->people[i].custody) ++i;
+            while (i<snapshot->count && vr_person_out(&snapshot->people[i])) ++i;
             if (i==snapshot->count) return;
         }
         card.retired=0;
@@ -291,6 +300,7 @@ void mod_hud_radio_case(const PeoRadioCase *snapshot,uint32_t now) {
 
 static const char *intel_tr(const char *zh,const char *en) { return intel.english ? en : zh; }
 static const char *card_person(const PeoRadioPerson *p) {
+    if (p->killed) return intel_tr("已击毙","Down");
     if (p->custody) return intel_tr("已控制","Custody");
     if (!p->visible) return p->last_sight_ms?intel_tr("失去目视","Lost"):intel_tr("未目视","Unseen");
     if (p->in_vehicle==2) return intel_tr("驾车","In vehicle");
@@ -429,13 +439,14 @@ static float vr_card_layout(uint32_t now) {
     int heard=v->role!=0 && card.role!=VR_CLEARED;
     int board=intel.has_case && !player;
     int seen=0,open=0,observed=0;
-    if (board) for (unsigned i=0;i<c->count;++i) if (!c->people[i].custody) {
+    if (board) for (unsigned i=0;i<c->count;++i) if (!vr_person_out(&c->people[i])) {
         open=1; seen|=!!c->people[i].visible; observed|=!!c->people[i].last_sight_ms;
     }
     int context=board && c->groups>1;
     int sight=!context && v->sight?v->sight:board?
               (!open?PEO_STOPPED:seen?PEO_SEEN:observed?PEO_LOST:0):0;
-    const char *headline=context?intel_tr("警情","Incident"):vr_report_title(sight,vr_police_phase(sight));
+    unsigned phase=vr_police_phase(sight);
+    const char *headline=context?intel_tr("警情","Incident"):vr_report_title(sight,phase);
     if (sight==PEO_LOST && !card.lost) card.lost_ms=now;
     card.lost=sight==PEO_LOST;
     unsigned stamp=intel.has_case?card.changed:heard?intel.received:card.changed;
@@ -468,7 +479,7 @@ static float vr_card_layout(uint32_t now) {
     }
     int summary=dense || intel.compact;
     unsigned facts=location+vehicle;
-    float goal=300;
+    float goal=VR_CARD_WIDTH;
     float height=18+24+((facts || clothes || people || intel.has_case || n || tags.count)?15:0)+
                  facts*25+clothes+((tags.count+2)/3)*26+(people?29:0)+(intel.has_case?29:0)+
                  (board?vr_rows_height(summary):0)+((n+1)/2)*29;
@@ -492,7 +503,8 @@ static float vr_card_layout(uint32_t now) {
         y+=24;
         if (height>42) {
             vr_rect(46,y+7,inner,1,VR_MAIN,33);
-            if (card.role==VR_LISTEN && card.signal) vr_sweep(46,y+7,inner,now-card.signal_ms);
+            if (card.role==VR_LISTEN && phase!=PEO_PHASE_INACTIVE)
+                vr_sweep(phase,46,y+7,inner,now-(card.signal?card.signal_ms:card.started));
             y+=15;
         }
         y=vr_draw_tags(&tags,y,inner,a);
@@ -525,12 +537,25 @@ static float vr_card_layout(uint32_t now) {
             vr_chip(46+.5f*(inner-width),y,width,label,0,a,0,0);
             y+=29;
         } else if (board) {
-            if (roster.pages) peo_snprintf(buf,sizeof(buf),intel_tr("嫌犯 %u   ·   在逃 %u   ·   控制 %u      %u/%u",
-                "%u total   /   %u free   /   %u held     %u/%u"),roster.total,roster.active,
-                roster.total-roster.active,roster.page+1,roster.pages);
-            else if (roster.active) peo_snprintf(buf,sizeof(buf),intel_tr("嫌犯 %u 人   ·   %u 人在逃   ·   %u 人已控制",
-                "%u total   /   %u free   /   %u held"),roster.total,roster.active,roster.total-roster.active);
-            else peo_snprintf(buf,sizeof(buf),intel_tr("共 %u 人   ·   全部已控制","All %u in custody"),roster.total);
+            if (roster.pages)
+                peo_snprintf(buf,sizeof(buf),intel_tr("嫌犯 %u · 在逃 %u · 控制 %u · 击毙 %u   %u/%u",
+                    "%u total / %u free / %u held / %u down  %u/%u"),
+                    roster.total,roster.active,roster.held,roster.killed,roster.page+1,roster.pages);
+            else if (roster.active)
+                peo_snprintf(buf,sizeof(buf),intel_tr("嫌犯 %u  ·  在逃 %u  ·  控制 %u  ·  击毙 %u",
+                    "%u total  /  %u free  /  %u held  /  %u down"),
+                    roster.total,roster.active,roster.held,roster.killed);
+            else if (roster.killed && roster.held)
+                peo_snprintf(buf,sizeof(buf),intel_tr("共 %u 人   ·   控制 %u   ·   击毙 %u",
+                    "%u total   /   %u held   /   %u down"),roster.total,roster.held,roster.killed);
+            else if (roster.killed)
+                peo_snprintf(buf,sizeof(buf),roster.total>1?
+                    intel_tr("共 %u 人   ·   全部已击毙","All %u down"):
+                    intel_tr("共 %u 人   ·   已击毙","%u suspect down"),roster.total);
+            else
+                peo_snprintf(buf,sizeof(buf),roster.total>1?
+                    intel_tr("共 %u 人   ·   全部已控制","All %u in custody"):
+                    intel_tr("共 %u 人   ·   已控制","%u in custody"),roster.total);
             float width=vr_min(inner,vr_text_width(buf,12)+14);
             vr_chip(46+.5f*(inner-width),y,width,buf,0,a,0,0);
             y+=29;

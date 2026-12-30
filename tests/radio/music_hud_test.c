@@ -59,6 +59,8 @@ static void check_positions(void) {
         assert(radio_ready(1000));
         unsigned n=vr.layers[VR_SONG].cost;
         assert(!vr.layers[VR_MEDIA].cost && n>0 && n<400);
+        const VrQuad *veil=find_color(VR_VEIL_TINT);
+        assert(veil && veil->alpha<=80 && !find_color(0x141418));
         const VrQuad *current=find_color(0xfafafa);
         assert(current);
         if (pos==PEO_MUSIC_RIGHT) assert(current->x>=1528 && current->x<1888);
@@ -226,11 +228,53 @@ static void check_coexistence(void) {
     mod_hud_radio_update(NULL);
 }
 
+static void check_media_and_song_animations(void) {
+    PeoRadioFrame f=sample();
+    f.channels=3; f.media_channel=1;
+    strcpy(f.title,"VICE-FM");
+    strcpy(f.media[0],"FIRST-LINE");
+    mod_hud_radio_update(&f);
+    assert(radio_ready(2000));
+    assert(vr_media_anim.opacity>0.f && vr_media_anim.opacity<1.f);
+    assert(vr_music.opacity>0.f && vr_music.opacity<1.f);
+    float eq0=find_color(0xc4c4c8)->h;
+    f.song.position_ms+=45; /* Intra-180ms 60 FPS smooth EQ interpolation */
+    mod_hud_radio_update(&f);
+    assert(radio_ready(2300));
+    assert(vr_media_anim.opacity==1.f && vr_music.opacity==1.f);
+    assert(find_color(0xc4c4c8)->h!=eq0);
+    float pushed_y=vr_music.y_pos.value;
+    assert(pushed_y>367.f);
+    uint32_t enter0=vr_media_anim.enter_ms;
+    strcpy(f.media[0],"SECOND-LINE");
+    mod_hud_radio_update(&f);
+    assert(radio_ready(2400));
+    assert(vr_media_anim.enter_ms==enter0 && vr_media_anim.cue_ms==2400);
+    /* Clear radio speech: VR_MEDIA fades out smoothly, VR_SONG springs upward to 367. */
+    f.title[0]=f.media[0][0]=0;
+    mod_hud_radio_update(&f);
+    assert(radio_ready(2500));
+    assert(vr_media_anim.opacity>0.f && vr_media_anim.opacity<1.f && vr.layers[VR_MEDIA].cost);
+    assert(radio_ready(2700));
+    assert(!vr_media_anim.shown && !vr.layers[VR_MEDIA].cost);
+    assert(vr_music.y_pos.value<pushed_y && vr_music.y_pos.value>367.f);
+    assert(radio_ready(3100));
+    assert(vr_music.y_pos.value==367.f);
+    /* Stop song: VR_SONG fades out smoothly over 240 ms instead of hard-cutting. */
+    f.song.active=0;
+    mod_hud_radio_update(&f);
+    assert(radio_ready(3200));
+    assert(vr_music.opacity>0.f && vr_music.opacity<1.f && vr.layers[VR_SONG].cost);
+    assert(!radio_ready(3450) && !vr_music.shown && !radio_hud.pages);
+    mod_hud_radio_update(NULL);
+}
+
 int main(void) {
     check_positions();
     check_animation();
     check_bottom_transition();
     check_program_bands();
     check_coexistence();
+    check_media_and_song_animations();
     return 0;
 }

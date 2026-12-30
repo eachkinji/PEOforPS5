@@ -187,6 +187,8 @@ static const Field fields[] = {
     FIELD("Callouts", "families", callout_mask, U8, 0, 15),
     FIELD("Callouts", "min_quiet_sec", callout_min_sec, U32, 15, 3600),
     FIELD("Callouts", "max_quiet_sec", callout_max_sec, U32, 15, 3600),
+    FIELD("PursuitDispatch", "roadblock_enabled", pursuit_roadblock_enabled, U8, 0, 1),
+    FIELD("callVCPD", "duty_wanted_music", duty_wanted_music, U8, 0, 1),
 };
 #undef FIELD
 
@@ -277,6 +279,7 @@ static void write_default_ini(const char *path) {
         "initial_level=2\n"
         "dispatch_mode=1\n"
         "blue_circle_scanner_audio=1\n"
+        "duty_wanted_music=1\n"
         "fake_call_enabled=1\n"
         "max_reinforce_waves=255\n"
         "crime_index=1\n"
@@ -387,6 +390,7 @@ static void write_default_ini(const char *path) {
         "patrol_quota_4star=10\n"
         "patrol_quota_5star=12\n"
         "enabled=1\n"
+        "roadblock_enabled=1\n"
         "last_seen_search=1\n"
         "dynamic_backup=1\n"
         "require_fleeing=1\n"

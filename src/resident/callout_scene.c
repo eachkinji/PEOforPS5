@@ -761,7 +761,7 @@ static int getaway(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t age) {
             return -1;
         }
         unbrake(ctx,a);
-        peo_task_veh_flee_coord(a->ref,a->car,scene.site,29.f);
+        peo_task_veh_flee_coord(a->ref,a->car,scene.site,34.f);
         a->step = 3;
     } else if (a->step == 1 && peo_ent_speed(a->car) < 1.f &&
                peo_veh_seat_free(a->car,0) && commandable(ctx,rider)) {
@@ -812,7 +812,7 @@ static int staged_drive(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t a
                 return 1;
             }
             if (scene.impact && ctx->now_ms-scene.impact_ms<=1500U) {
-                peo_task_veh_flee_coord(r,car,pos,26.f);
+                peo_task_veh_flee_coord(r,car,pos,32.f);
                 break;
             }
             if (age<10000U && (scene.id==CO_HITRUN ||
@@ -823,7 +823,7 @@ static int staged_drive(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t a
             PeoEntityRef law=nearby_officer(ctx,pos,35.f);
             if (peo_ref_valid(law) && peo_ent_has_los(r,law)) {
                 PeoVec3 origin=peo_ref_equal(law,ctx->player_ref) ? ctx->player_pos : peo_ent_coords(law);
-                peo_task_veh_flee_coord(r,car,origin,33.f);
+                peo_task_veh_flee_coord(r,car,origin,38.f);
                 break;
             }
             if (!a->step) peo_task_veh_drive_wander(r,car,15.f,DRIVE_NORMAL);
@@ -833,7 +833,7 @@ static int staged_drive(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t a
         case CO_ROBBERY: {
             int ready=equip(a,K17,ctx->now_ms);
             if (ready<1) return ready;
-            peo_task_veh_flee_coord(r,car,scene.site,30.f);
+            peo_task_veh_flee_coord(r,car,scene.site,35.f);
             break;
         }
         case CO_DRIVEOFF:
@@ -848,7 +848,7 @@ static int staged_drive(const PeoFrameCtx *ctx, const PeoPedSnap **p, uint32_t a
             if (a->step==1) { a->order_ms=ctx->now_ms; a->step=2; return 1; }
             if (ctx->now_ms-a->order_ms<2500U) return 1;
             unbrake(ctx,a);
-            peo_task_veh_flee_coord(r,car,scene.site,23.f);
+            peo_task_veh_flee_coord(r,car,scene.site,29.f);
             break;
         default: return -1;
     }

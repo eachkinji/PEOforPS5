@@ -34,7 +34,7 @@ static void check_case_ownership(void) {
     mod_hud_radio_intel(&f,now);
     c.groups=2;
     c.other_count=1;
-    c.other[0]=(PeoRadioSummary){62,0,9,0};
+    c.other[0]=(PeoRadioSummary){62,0,9,0,0};
     c.other_stars[4]=9;
     mod_hud_radio_case(&c,now);
     role_frame(now+3000);

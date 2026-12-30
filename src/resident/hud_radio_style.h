@@ -7,7 +7,9 @@ enum { VR_MAIN=0xffffff, VR_META=0xc4c4c4, VR_HINT=0xb5b9c0, VR_LOST=0x999999,
        VR_CHANNELS=3, VR_CARD=3, VR_MEDIA=4, VR_OTHER=5, VR_SONG=6, VR_LAYERS=7, VR_CAP=600 };
 /* The only rounded surfaces are the police and now-playing panels.
  * Design units are 1080p pixels. All rows, chips and tags are square. */
-enum { VR_PANEL_RADIUS=16, VR_SURFACE=0x0e0e0e, VR_PANEL_EDGE=0xe0e3e6 };
+enum { VR_PANEL_RADIUS=16, VR_CARD_WIDTH=300, VR_SURFACE=0x0e0e0e, VR_VEIL_TINT=0x3a3e48 };
+enum { VR_AIM=109, VR_RECEIVE, VR_SHIELD, VR_STAR, VR_LEFT, VR_RIGHT, VR_ROOF, VR_GLINT };
+_Static_assert(DUTY_GLYPHS < (DUTY_SHEETS-1)*DUTY_CELLS+VR_AIM,"Radio symbols overlap text");
 typedef struct {
     float x,y,w,h,u,v,du,dv;
     unsigned color;
@@ -30,6 +32,12 @@ static float vr_min(float a,float b) { return a<b?a:b; }
 static float vr_max(float a,float b) { return a>b?a:b; }
 static float vr_sat(float x) { return vr_max(0.f,vr_min(x,1.f)); }
 static float vr_out(float x) { x=1-vr_sat(x); return 1-x*x*x; }
+static float vr_pulse(float t,float start,float span) {
+    float f=(t-start)/span;
+    if (f<=0 || f>=1) return 0;
+    f=f<.34f?f/.34f:(1-f)/.66f;
+    return f*f*(3-2*f);
+}
 static float vr_pixel(float x) { return .5f*(int)(2*x+.5f); }
 static float vr_height(float h,float p) { return 2+(h-2)*vr_out((p-.14f)/.22f); }
 static float vr_width(float w,float p) {
@@ -76,6 +84,15 @@ static void vr_icon(unsigned icon,float x,float y,float w,float h,unsigned c,int
     float inset=icon>=14?.25f:0;
     vr_quad(DUTY_SHEETS-1,x,y,w,h,(tile%12)*21+inset,(tile/12)*21+inset,21-2*inset,21-2*inset,c,a);
 }
+static void vr_symbol(unsigned tile,float x,float y,float w,float h,unsigned color,int a) {
+    vr_quad(DUTY_SHEETS-1,x,y,w,h,(tile%12)*21+.25f,(tile/12)*21+.25f,20.5f,20.5f,color,a);
+}
+/* 2-axis feathered grey-translucent veil anchored to the screen bezel (as in
+ * Veyra RadioLyricsOverlay.qml) so neither sky nor street reveals a box edge. */
+static void vr_veil_edge(int right_side,float y,float h,float w,int alpha) {
+    if (w<=0 || h<=0 || alpha<=0) return;
+    vr_symbol(right_side?VR_RIGHT:VR_LEFT,right_side?1920.f-w:0.f,y,w,h,VR_VEIL_TINT,alpha);
+}
 /* Support notifications, speaker captions and secondary incidents share
  * the same square silhouette, including during their reveal. */
 static void vr_strip(float x,float y,float w,float h,unsigned accent,int alpha) {
@@ -92,17 +109,6 @@ static void vr_surface(float x,float y,float w,float h) {
     vr_rect(x+w-r,y+r,r,h-2*r,VR_SURFACE,179);
     for (unsigned i=0;i<4;++i)
         vr_icon(i,x+((i==1||i==2)?w-r:0),y+(i>=2?h-r:0),r,r,VR_SURFACE,179);
-}
-/* The separate station panel retains its original outline. */
-static void vr_media_panel(float x,float y,float w,float h) {
-    vr_surface(x,y,w,h);
-    float r=VR_PANEL_RADIUS;
-    for (unsigned i=0;i<4;++i)
-        vr_icon(4+i,x+((i==1||i==2)?w-r:0),y+(i>=2?h-r:0),r,r,VR_PANEL_EDGE,158);
-    vr_rect(x+r,y,w-2*r,2,VR_PANEL_EDGE,158);
-    vr_rect(x+r,y+h-2,w-2*r,2,VR_PANEL_EDGE,158);
-    vr_rect(x,y+r,2,h-2*r,VR_PANEL_EDGE,158);
-    vr_rect(x+w-2,y+r,2,h-2*r,VR_PANEL_EDGE,158);
 }
 static void vr_glyph(unsigned g,float x,float y,float px,unsigned c,int alpha) {
     if (!g) return;

@@ -261,6 +261,8 @@ void         peo_audio_sb_sound_play(int32_t sound_id);
 int          peo_audio_sb_sound_is_playing(int32_t sound_id);
 void         peo_audio_sb_sound_stop(int32_t sound_id);
 void         peo_audio_sb_sound_cleanup(int32_t sound_id);
+int          peo_audio_music_trigger(const char *event_name);
+int          peo_audio_music_cancel(const char *event_name);
 
 /* 游戏原版语音引擎接口（无自拟字幕，触发游戏原版语音、口型与自带字幕） */
 uint32_t     peo_speech_get_ped_voice_hash(void *ped_ptr);
@@ -450,6 +452,7 @@ void         peo_ped_set_vulnerable_to_execution(PeoEntityRef ped, int enable);
 void         peo_task_enter_vehicle(PeoEntityRef ped, PeoEntityRef veh, int timeout_ms, int seat, float speed, int flag);
 void         peo_task_veh_drive_wander(PeoEntityRef ped, PeoEntityRef veh, float speed, int style);
 void         peo_task_veh_flee_coord(PeoEntityRef ped, PeoEntityRef veh, PeoVec3 from_pos, float speed);
+void         peo_task_veh_temp_action(PeoEntityRef ped, PeoEntityRef veh, int action, int time_ms);
 void         peo_task_knocked_out_duration(PeoEntityRef ped, int ms);
 int          peo_task_request_getup(PeoEntityRef ped);
 

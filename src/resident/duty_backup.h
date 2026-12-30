@@ -333,7 +333,7 @@ static int backup_site(BackupUnit *u, const PeoFrameCtx *ctx) {
 /* The requested unit owns its driver. Replace the entity chase with a fixed
  * search waypoint on loss of sight, never refresh it from an unseen actor.
  * A busy driver keeps their current task and does not consume a retry. */
-static int backup_chase(BackupUnit *u, const PeoFrameCtx *ctx, int visible) {
+static int backup_chase(BackupUnit *u, const PeoFrameCtx *ctx, int visible, int suspect_on_foot) {
     PeoEntityRef car = u->car.ref, driver = u->driver.ref;
     uint32_t now = ctx->now_ms;
     int first = u->step == BK_SEAT;
@@ -344,21 +344,44 @@ static int backup_chase(BackupUnit *u, const PeoFrameCtx *ctx, int visible) {
         u->motion = now;
         u->retries = 0;
     }
+    if (visible && suspect_on_foot && d <= 24.f * 24.f) {
+        if (!u->approached && backup_free_driver(driver)) {
+            if (u->siren) { peo_veh_set_siren_ai(car, 0); u->siren = 0; }
+            peo_veh_halt(car, 4.f, 2);
+            u->halted = 1;
+            peo_task_leave_any_vehicle(driver, 0, 256);
+            u->approached = 1;
+            u->order = now;
+        }
+        u->step = BK_SITE;
+        return 1;
+    }
     if (!first) u->step = visible && d <= 35.f*35.f ? BK_SITE : BK_ROAD;
     int resume = visible && u->searching && now - u->order >= 800U;
     int search = !visible && !u->searching;
-    int stalled = visible && !u->searching && d > 20.f*20.f && peo_ent_speed(car) <= 1.f &&
-                  now - u->motion >= 3000U && now - u->order >= 3000U && u->retries < 3;
-    if (!first && !search && !resume && !stalled) return 1;
+    int foot_drive = visible && suspect_on_foot && (!u->searching || now - u->order >= 2200U);
+    int stalled = visible && !suspect_on_foot && !u->searching && d > 20.f*20.f &&
+                  peo_ent_speed(car) <= 1.5f && now - u->motion >= 2500U &&
+                  now - u->order >= 2500U && u->retries < 8;
+    if (!first && !search && !resume && !stalled && !foot_drive) return 1;
     if (peo_is_cop_in_arrest_session(u->driver.slot) || !backup_free_driver(driver) ||
         (peo_ped_is_in_any_vehicle(ctx->player_ref) &&
          peo_ref_equal(peo_ped_get_vehicle(ctx->player_ref), car)) ||
         (peo_ref_valid(ctx->partner_ref) && peo_ped_is_in_any_vehicle(ctx->partner_ref) &&
          peo_ref_equal(peo_ped_get_vehicle(ctx->partner_ref), car))) return 1;
-    if (visible && !backup_suspect(ctx, u->target, NULL)) return 1;
+    if (visible && !suspect_on_foot && !backup_suspect(ctx, u->target, NULL)) return 1;
     if (first) { peo_veh_set_siren_ai(car, 1); u->siren = 1; }
-    if (visible) peo_task_veh_chase(driver, u->target);
-    else peo_task_veh_drive_to_dest(driver, car, u->goal, 20.f, 0x000C002CU);
+    if (visible && suspect_on_foot) {
+        peo_task_veh_drive_to_dest(driver, car, u->goal, 34.f, 0x00110214U);
+    } else if (visible) {
+        /* 首次停滞先重连 TASK_VEHICLE_CHASE，再次停滞则切高速绕障路线脱困。 */
+        if (stalled && !first && (u->retries & 1U))
+            peo_task_veh_drive_to_dest(driver, car, u->goal, 36.f, 0x00110214U);
+        else
+            peo_task_veh_chase(driver, u->target);
+    } else {
+        peo_task_veh_drive_to_dest(driver, car, u->goal, 34.f, 0x00110214U);
+    }
     if (stalled && !first) ++u->retries;
     u->searching = !visible;
     u->order = now;
@@ -378,7 +401,7 @@ static int backup_tick(BackupUnit *u, const PeoFrameCtx *ctx, PeoEntityRef subje
     } else if (age > 90000U || (u->step == BK_ROAD && age > 55000U)) return 0;
     if (ctx->now_ms - u->checked < (u->step < BK_ROAD ? 100U : 400U)) return 1;
     u->checked = ctx->now_ms;
-    int visible = 0;
+    int visible = 0, suspect_on_foot = 0;
     if (pursuit) {
         const PeoPedSnap *p = peo_ref_equal(u->target, subject) ? sample(ctx, subject) : NULL;
         if (!p || p->slot != u->target_slot || p->incident_id != u->incident ||
@@ -387,11 +410,11 @@ static int backup_tick(BackupUnit *u, const PeoFrameCtx *ctx, PeoEntityRef subje
         if (!peo_law_response(p, &call) || call.reported_ms != u->report) return 0;
         visible = call.visible && peo_law_police_sight(ctx, subject, u->incident);
         if (visible) {
-            if (!p->in_vehicle || !peo_ref_valid(driver_vehicle(subject)) ||
-                peo_ped_incapacitated(ctx, subject)) return 0;
+            if (peo_ped_incapacitated(ctx, subject)) return 0;
+            suspect_on_foot = !p->in_vehicle || !peo_ref_valid(driver_vehicle(subject));
             u->goal = call.pos;
             u->sight = ctx->now_ms;
-        } else if (ctx->now_ms - u->sight > 12000U) return 0;
+        } else if (ctx->now_ms - u->sight > 28000U) return 0;
     }
     if (u->kind == DUTY_BACKUP_LANE && (!peo_ent_exists(u->stopped) || peo_ent_is_dead(u->stopped) ||
         peo_ent_speed(u->stopped) > 1.5f || peo_dist_sq(peo_ent_coords(u->stopped), u->goal) > 25.f*25.f))
@@ -414,10 +437,19 @@ static int backup_tick(BackupUnit *u, const PeoFrameCtx *ctx, PeoEntityRef subje
         }
         return 1;
     }
+    /* 追捕支援警员下车后继续徒步冲刺追捕可见目标，不中途放弃。 */
+    if (pursuit && !peo_ped_is_in_any_vehicle(driver) && u->approached) {
+        u->motion = ctx->now_ms;
+        if (visible && ctx->now_ms - u->order >= 2200U && backup_free_driver(driver)) {
+            peo_task_go_to_entity(driver, u->target, 10000, 2.5f, 3.0f);
+            u->order = ctx->now_ms;
+        }
+        return 1;
+    }
     if (!peo_ref_equal(driver_vehicle(driver), car))
         return u->step == BK_SEAT && ctx->now_ms - u->seated < 1500U &&
                !peo_ref_valid(peo_veh_ped_in_seat(car, -1));
-    if (pursuit) return backup_chase(u, ctx, visible);
+    if (pursuit) return backup_chase(u, ctx, visible, suspect_on_foot);
     if (u->step == BK_SEAT) {
         if (!backup_free_driver(driver)) return 0;
         if (u->kind != DUTY_BACKUP_TOW) { peo_veh_set_siren_ai(car, 1); u->siren = 1; }

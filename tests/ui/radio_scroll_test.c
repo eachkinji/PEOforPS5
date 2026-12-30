@@ -52,7 +52,7 @@ static void independent(void) {
     VrVoice *p=&voices[officer];
     assert(p->msg.role==7 && p->msg.source && p->progress==0);
     present(t+360,400);
-    assert(p->progress==1 && p->overflow>0 && p->width==500 && p->height>32);
+    assert(p->progress==1 && p->overflow>0 && p->width==VR_CARD_WIDTH && p->height>32);
     assert(vr_ticker(p->overflow,1200,p->speed)==0);
     assert(vr_ticker(p->overflow,1700,p->speed)>0);
     uint32_t old=p->start;

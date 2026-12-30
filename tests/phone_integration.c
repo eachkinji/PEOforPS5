@@ -362,6 +362,16 @@ UNUSED_MODULE(mod_police_ai)
 UNUSED_MODULE(mod_pursuit)
 void pursuit_intercept_reset(void) {}
 void pursuit_intercept_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {}
+void pursuit_roadblock_init(void) {}
+void pursuit_roadblock_reset(const PeoFrameCtx *ctx) {}
+void pursuit_roadblock_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {}
+int pursuit_roadblock_active(void) { return 0; }
+void duty_music_init(void) {}
+void duty_music_invalidate(void) {}
+void duty_music_shutdown(void) {}
+void duty_music_tick(const PeoFrameCtx *ctx, const PeoConfig *cfg) {}
+uint8_t duty_music_state(void) { return 0; }
+uint8_t duty_music_stars(void) { return 0; }
 #undef UNUSED_MODULE
 
 #define PEO_PHONE_DIR "."

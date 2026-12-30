@@ -314,6 +314,18 @@ int main(void) {
            cfg.gang_hold_radius == 20 && cfg.law_player_cordon_shield == 0);
     check_crime_config(path);
     check_dispatch_config(path);
+    /* Verify new roadblock_enabled and duty_wanted_music options. */
+    assert(def.pursuit_roadblock_enabled == 1 && def.duty_wanted_music == 1);
+    f = fopen(path, "w");
+    assert(f);
+    fputs("[PursuitDispatch]\nroadblock_enabled=0\n[callVCPD]\nduty_wanted_music=0\n", f);
+    fclose(f);
+    assert(peo_load_ini(path, &cfg, &host) && !cfg.pursuit_roadblock_enabled && !cfg.duty_wanted_music);
+    f = fopen(path, "w");
+    assert(f);
+    fputs("[PursuitDispatch]\nroadblock_enabled=2\n[callVCPD]\nduty_wanted_music=-1\n", f);
+    fclose(f);
+    assert(peo_load_ini(path, &cfg, &host) && cfg.pursuit_roadblock_enabled == 1 && cfg.duty_wanted_music == 1);
     assert(!remove(path));
-    puts("PASS INI defaults, aliases, ranges, recovery, legacy GangHit, faction, air support, crime and dispatch options");
+    puts("PASS INI defaults, aliases, ranges, recovery, legacy GangHit, faction, air support, crime, dispatch, roadblock & duty music options");
 }
